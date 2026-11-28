@@ -10,7 +10,8 @@
 // parts, the hover rule, and no worktree nesting.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, machines, theme, run, openOverlay, window, shared, checking } from "herdr";
+import { spaces, panes, machines, theme, run, openOverlay, window, shared, checking, terminals } from "herdr";
+import { scheduledSpaces, scheduleTag } from "../engines/schedule.js";
 import { icon, hoverBg, iconButton, spinner } from "../lib/ui.js";
 import { narrow } from "../lib/layout.js";
 import { FOREIGN, KEYS, read, prefs, setPref } from "../lib/store.js";
@@ -161,6 +162,8 @@ export class Spaces {
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const g = this.git.git[where(w, this.ps)] ?? null;
     const tl = g ? tail(g, w.name) : null;
+    // A scheduled agent's space: a clock and its state or next run (engines/schedule.js).
+    const sched = (this.scheduled ?? scheduledSpaces(terminals())).get(w.id);
     return v_flex().relative().id(it.key).pl(indent(folder, nested)).pr(8).h(22).flex_none().justify_center().rounded(6)
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(hoverBg(t, "chrome"))))
@@ -186,6 +189,10 @@ export class Spaces {
         .child(h_flex().size(14).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?"))
         .child(div().flex_shrink(0).max_w(150).truncate().text_color(frozen ? t.dim : t.foreground).child(w.name))
         .when(frozen, (el) => el.child(svg(icon("snowflake")).size(12).flex_none().text_color(t.ansi4 ?? t.dim)))
+        .when(Boolean(sched) && !frozen, (el) => el.child(h_flex().flex_none().gap(3).items_center().text_size(10.5)
+          .text_color(sched.state === "running" ? (t.ansi2 ?? t.accent) : sched.state === "open" ? (t.ansi3 ?? t.foreground) : t.dim)
+          .child(svg(icon("clock")).size(11).flex_none().text_color(t.dim))
+          .child(scheduleTag(sched))))
         .child(tl ? h_flex().flex_1().min_w(0).gap(5).justify_end().items_center().text_size(11.5).text_color(t.dim)
           .when(Boolean(tl.where), (el) => el.child(div().min_w(0).truncate().child(tl.where)))
           .when(tl.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`↑${tl.ahead}`)))
@@ -231,6 +238,7 @@ export class Spaces {
     const rail = narrow();
     this.ps = panes();
     const { items, hiddenFrozen } = liveList();
+    this.scheduled = scheduledSpaces(terminals());
     const colors = shared(FOREIGN.spaceColors) ?? {};
     const hiding = Boolean(prefs().hideFrozen);
     const killed = read(KEYS.killed, []).length;
