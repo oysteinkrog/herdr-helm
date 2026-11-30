@@ -7,6 +7,7 @@
 // keyboard and the pointer both move, so a stale hover (Herdr issue #753) never hides it.
 import { div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
+import { keys, shared } from "herdr";
 
 export const icon = (name) => `mods/helm/icons/${name}.svg`;
 
@@ -68,8 +69,31 @@ export function menuKey(key, state, count, pick, close) {
   return true;
 }
 
-// Menu rows. items: [{ label, icon?, iconColor?, sep?, check? }] (sep draws a line above the
-// row, check a tick at its end).
+// keys.json's "ctrl-alt-z" as people read it: "Ctrl+Alt+Z".
+export function keyText(stroke) {
+  const names = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Super", secondary: "Ctrl", fn: "Fn" };
+  const special = { pageup: "PageUp", pagedown: "PageDown", escape: "Esc", backspace: "Backspace", space: "Space" };
+  return stroke.trim().split(/\s+/).map((one) => {
+    const parts = one.split("-");
+    const key = parts.pop() || "-";
+    const k = special[key] ?? (/^f\d+$/.test(key) ? key.toUpperCase() : key.length === 1 ? key.toUpperCase() : key[0].toUpperCase() + key.slice(1));
+    return [...parts.map((m) => names[m] ?? m), k].join("+");
+  }).join(" ");
+}
+
+// The key that runs one of these actions in the shown layout ("Ctrl+Alt+Z"), or null. A key in
+// the layout's own section wins over the same key in the global one; the shortest key is shown.
+export function keyFor(...actions) {
+  const shown = `layout:${shared("layout") ?? ""}`;
+  const list = (keys() ?? []).filter((k) => k.section === shown || k.section === "global");
+  const mine = new Set(list.filter((k) => k.section === shown).map((k) => k.keys));
+  const hits = list.filter((k) => actions.includes(k.action) && !(k.section === "global" && mine.has(k.keys)));
+  hits.sort((a, b) => (a.section === shown ? 0 : 1) - (b.section === shown ? 0 : 1) || a.keys.length - b.keys.length);
+  return hits.length ? keyText(hits[0].keys) : null;
+}
+
+// Menu rows. items: [{ label, icon?, iconColor?, sep?, check?, key? }] (sep draws a line above the
+// row, check a tick at its end, key the shortcut, dim, at the right).
 // state: { at } on the part. The selected row uses t.selected, and the pointer moves it.
 export function menuRows(t, idPrefix, items, state, pick) {
   return items.map((it, i) => v_flex()
@@ -80,6 +104,7 @@ export function menuRows(t, idPrefix, items, state, pick) {
       .on_click(() => pick(i))
       .child(it.icon ? svg(icon(it.icon)).size(14).flex_none().text_color(it.iconColor ?? t.muted) : div().size(14).flex_none())
       .child(div().flex_1().truncate().child(it.label))
+      .when(Boolean(it.key), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(it.key)))
       .when(Boolean(it.check), (el) => el.child(svg(icon("check")).size(14).flex_none().text_color(t.foreground)))));
 }
 

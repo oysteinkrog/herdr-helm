@@ -12,6 +12,8 @@ export const COMMANDS = {
   "space-prev": "status",
   "space-back": "status",
   "hide-frozen": "status",
+  "freeze-or-thaw-space": "status",
+  "kill-space": "status",
   "panel-asks": "status",
   "asks-open": "status",
   "panel-files": "status",

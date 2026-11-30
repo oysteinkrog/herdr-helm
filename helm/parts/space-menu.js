@@ -1,4 +1,4 @@
-// A space's right-click menu (popup, 210 x 320): Freeze space… or Thaw space, Kill space…, Rename, the
+// A space's right-click menu (popup, 260 x 320, each row with its key): Freeze space… or Thaw space, Kill space…, Rename, the
 // worktree items when the space is in a git repo, and Close. Up and down move the selection,
 // Enter picks, Escape closes; the selection follows the pointer.
 //
@@ -7,7 +7,7 @@
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { theme, spaces, panes, run, exec, openOverlay, closeOverlay } from "herdr";
-import { menuKey, menuRows } from "../lib/ui.js";
+import { menuKey, menuRows, keyFor } from "../lib/ui.js";
 import { place } from "../engines/spaces/folders.js";
 import { refresh } from "../engines/freeze.js";
 
@@ -49,13 +49,13 @@ export class SpaceMenu {
     const worktree = (action) => () => openOverlay({ mod: "worktree", kind: "dialog", ...(action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: { space: s.id, action } });
     return [
       this.frozen
-        ? { label: "Thaw space", icon: "snowflake", act: () => openOverlay({ mod: "helm", kind: "dialog", width: 420, props: { part: "thaw", space: s.id } }) }
-        : { label: "Freeze space…", icon: "snowflake", act: () => openOverlay({ mod: "helm", kind: "dialog", width: 480, props: { part: "freeze", space: s.id } }) },
-      { label: "Kill space…", icon: "power", act: () => openOverlay({ mod: "helm", kind: "dialog", width: 460, props: { part: "kill", space: s.id } }) },
-      { label: "Rename", sep: true, act: () => run("space.rename", { id: s.id }) },
+        ? { label: "Thaw space", icon: "snowflake", key: keyFor("helm.freeze-or-thaw-space"), act: () => openOverlay({ mod: "helm", kind: "dialog", width: 420, props: { part: "thaw", space: s.id } }) }
+        : { label: "Freeze space…", icon: "snowflake", key: keyFor("helm.freeze-or-thaw-space"), act: () => openOverlay({ mod: "helm", kind: "dialog", width: 480, props: { part: "freeze", space: s.id } }) },
+      { label: "Kill space…", icon: "power", key: keyFor("helm.kill-space"), act: () => openOverlay({ mod: "helm", kind: "dialog", width: 460, props: { part: "kill", space: s.id } }) },
+      { label: "Rename", sep: true, key: keyFor("space.rename"), act: () => run("space.rename", { id: s.id }) },
       ...(this.git ? [{ label: "New worktree", act: worktree("new") }, { label: "Open worktree", act: worktree("open") }] : []),
       ...(this.git === "linked" ? [{ label: "Remove worktree", act: worktree("remove") }] : []),
-      { label: "Close", sep: true, act: () => run("space.close", { id: s.id }) },
+      { label: "Close", sep: true, key: keyFor("space.close"), act: () => run("space.close", { id: s.id }) },
     ];
   }
 

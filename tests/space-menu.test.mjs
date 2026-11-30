@@ -87,3 +87,23 @@ test("the Frozen tab shows its space as frozen and Enter thaws it, clearing both
   assert.equal(f.error, null);
   assert.match(H.notices.at(-1).title, /Thawed api/);
 });
+
+test("the space menu shows each action's key from the shown layout, and the keys open Freeze, Thaw and Kill", async () => {
+  resetHerdr({ spaces: [{ ...space, active: true }] });
+  H.store.set("layout", "krog-next");
+  H.keys = [
+    { section: "global", keys: "shift-f2", action: "space.rename" },
+    { section: "layout:krog-next", keys: "ctrl-alt-z", action: "helm.freeze-or-thaw-space" },
+    { section: "layout:krog-next", keys: "ctrl-alt-k", action: "helm.kill-space" },
+    { section: "layout:krog", keys: "ctrl-alt-q", action: "helm.kill-space" },
+  ];
+  const m = new SpaceMenu();
+  m.init({ space: "sp1", frozen: false }, null);
+  assert.deepEqual(m.items().map((i) => i.key ?? null), ["Ctrl+Alt+Z", "Ctrl+Alt+K", "Shift+F2", null]);
+  const { Commands } = await import("../helm/engines/commands.js");
+  const c = new Commands();
+  c.run("freeze-or-thaw-space", null);
+  assert.equal(H.overlays.at(-1).props.part, "freeze");
+  c.run("kill-space", null);
+  assert.equal(H.overlays.at(-1).props.part, "kill");
+});

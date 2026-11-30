@@ -1,6 +1,8 @@
 // The key commands that act on the whole window (PLAN.md 2.5). The status part owns them: the
 // krog layout always shows the status bar, and a key reaches only shown copies (PLAN.md 2.9).
-import { spaces, notify, run } from "herdr";
+import { spaces, notify, run, openOverlay, terminals } from "herdr";
+import { KEYS, read } from "../lib/store.js";
+import { frozenSpaces } from "./freeze.js";
 import { prefs, setPref } from "../lib/store.js";
 import { togglePanel } from "../lib/layout.js";
 import { liveList } from "./spaces/live.js";
@@ -40,6 +42,18 @@ export class Commands {
       case "space-back":
         if (!this.prev || !spaces().some((s) => s.id === this.prev)) notify({ title: "No previous space", timeout: 2500 });
         else this.select(this.prev);
+        return true;
+      // The shown space: Freeze (asks first) or Thaw, and Kill (asks first).
+      case "freeze-or-thaw-space": {
+        if (!active) return true;
+        const frozen = frozenSpaces(terminals(), read(KEYS.freeze, {})).has(active);
+        openOverlay(frozen
+          ? { mod: "helm", kind: "dialog", width: 420, props: { part: "thaw", space: active } }
+          : { mod: "helm", kind: "dialog", width: 480, props: { part: "freeze", space: active } });
+        return true;
+      }
+      case "kill-space":
+        if (active) openOverlay({ mod: "helm", kind: "dialog", width: 460, props: { part: "kill", space: active } });
         return true;
       case "hide-frozen":
         setPref("hideFrozen", !prefs().hideFrozen);

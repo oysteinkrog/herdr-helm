@@ -90,7 +90,7 @@ export class Spaces {
   }
 
   menu(w, frozen) {
-    openOverlay({ mod: "helm", kind: "popup", width: 210, height: 320, props: { part: "space-menu", space: w.id, frozen } });
+    openOverlay({ mod: "helm", kind: "popup", width: 260, height: 320, props: { part: "space-menu", space: w.id, frozen } });
   }
 
   newFolder(machine) {
