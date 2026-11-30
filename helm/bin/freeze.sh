@@ -233,12 +233,12 @@ hide_shells() {
   return 0
 }
 
-# After a full thaw: name the tabs again (a terminal comes back into its old tab id, unnamed)
+# After a full thaw: name the tabs again, put them back in order (a terminal comes back into its old tab id, unnamed)
 # and close the Frozen tab.
 show_shells() {
   local f=$1 tab ids i x
   tab=$(jq -r '.frozen_tab // empty' "$f"); [ -n "$tab" ] || return 0
-  ids=$(jq -r '[.tabs[]?.id] | join(" ")' "$f")
+  ids=$(jq -r '[.terminals[].tab // empty] | unique | join(" ")' "$f")
   for ((i = 0; i < 25; i++)); do
     "$APP" ls 2>/dev/null | jq -e --arg ids "$ids" '[.spaces[]?.tabs[]?.id] as $have | ($ids | split(" ") | map(select(. != ""))) - $have | length == 0' >/dev/null && break
     sleep 0.2
@@ -246,6 +246,11 @@ show_shells() {
   while IFS= read -r x; do
     app_do tab.rename "$x" >/dev/null
   done < <(jq -c '.tabs[]? | select((.name // "") != "" and (.name | test("^[0-9]+$") | not)) | {id, name}' "$f")
+  # Back in their old order (the terminals come back in whatever order they start). tab.move counts from 1.
+  while IFS= read -r x; do
+    app_do tab.move "$x" >/dev/null
+  done < <(jq -c --argjson have "$("$APP" ls 2>/dev/null | jq -c '[.spaces[]?.tabs[]?.id]' || echo '[]')" \
+    '[.tabs[]? | select(.id as $i | $have | index($i))] | to_entries[] | {id:.value.id, index:(.key + 1)}' "$f")
   app_do tab.close "$(jq -cn --arg t "$tab" '{id:$t}')" >/dev/null
   return 0
 }
