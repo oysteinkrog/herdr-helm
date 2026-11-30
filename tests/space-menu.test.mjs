@@ -41,7 +41,7 @@ test("the freeze plan helpers name programs and find busy agents", () => {
 // exec stand-in for freeze.sh: answers by subcommand.
 const fakeScript = (answers) => async (_cmd, args) => {
   const sub = args[3];
-  if (sub === "version") return { code: 0, stdout: "1\n", stderr: "" };
+  if (sub === "version") return { code: 0, stdout: "2\n", stderr: "" };
   return { code: 0, stdout: JSON.stringify(answers[sub] ?? []), stderr: "" };
 };
 
@@ -55,10 +55,35 @@ test("freeze runs freeze.sh, marks the space frozen and closes with a toast", as
 });
 
 test("thaw refuses when the script on that machine is another version", async () => {
-  resetHerdr({ spaces: [space], exec: async (_c, args) => (args[3] === "version" ? { code: 0, stdout: "2\n", stderr: "" } : { code: 0, stdout: "[]", stderr: "" }) });
+  resetHerdr({ spaces: [space], exec: async (_c, args) => (args[3] === "version" ? { code: 0, stdout: "1\n", stderr: "" } : { code: 0, stdout: "[]", stderr: "" }) });
   const t = new Thaw();
   t.init({ space: "sp1" }, null);
   await t.go({ notify() {} });
-  assert.match(t.error, /version 2, this helm needs 1/);
+  assert.match(t.error, /version 1, this helm needs 2/);
   assert.equal(H.notices.length, 0);
+});
+
+test("the Frozen tab shows its space as frozen and Enter thaws it, clearing both mirrors", async () => {
+  const home = { id: "home/sp9", name: "api", machine: "home", tabs: [] };
+  const calls = [];
+  resetHerdr({ spaces: [home], exec: async (_c, args, opts) => {
+    const sub = args[3];
+    calls.push([sub, args[4], opts.on]);
+    if (sub === "version") return { code: 0, stdout: "2\n", stderr: "" };
+    if (sub === "list") return { code: 0, stdout: calls.some((c) => c[0] === "thaw") ? "[]" : '[{"space":"sp9","count":2,"frozen_at":"2026-11-30T08:00:00Z","addresses":["t1"]}]', stderr: "" };
+    if (sub === "thaw") return { code: 0, stdout: '{"thawed":2,"left":0,"errors":[]}', stderr: "" };
+    return { code: 1, stdout: "", stderr: "?" };
+  } });
+  H.store.set("space-freeze.frozen", { "home/sp9": { count: 2 } });
+  const { Frozen } = await import("../helm/parts/frozen.js");
+  const f = new Frozen();
+  f.init({ space: "sp9" }, null);
+  await f.load();
+  assert.equal(f.state.count, 2);
+  await f.thaw({ notify() {} });
+  assert.deepEqual(calls.find((c) => c[0] === "thaw"), ["thaw", "sp9", "home"]);
+  assert.equal(f.state, false);
+  assert.deepEqual(H.store.get("space-freeze.frozen"), {});
+  assert.equal(f.error, null);
+  assert.match(H.notices.at(-1).title, /Thawed api/);
 });

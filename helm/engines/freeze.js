@@ -9,7 +9,7 @@
 import { exec, appHome, shared } from "herdr";
 import { KEYS, read, write } from "../lib/store.js";
 
-export const SCRIPT_VERSION = "1";
+export const SCRIPT_VERSION = "2";
 
 // Frozen spaces as app space ids ("box/sp1" for another machine). A label on a live terminal
 // counts; the mirror counts only when a terminal it lists is no longer live, so an old copy of

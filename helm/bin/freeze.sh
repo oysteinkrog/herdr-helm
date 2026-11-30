@@ -3,8 +3,10 @@
 # The space-freeze mod runs it there (exec with `on`); it also works by hand.
 #
 #   freeze.sh plan SPACE           JSON: what runs in each terminal of SPACE and how it would resume
-#   freeze.sh freeze SPACE [NAME]  stop those programs (shells and tabs stay) and save how to resume them
-#   freeze.sh thaw SPACE           start them again in the same terminals, then drop the saved state
+#   freeze.sh freeze SPACE [NAME]  stop those programs, save how to resume them, and swap the space's
+#                                  idle shells for one "Frozen" tab with a Thaw button
+#   freeze.sh thaw SPACE           start them again (in new terminals when their shells were closed),
+#                                  close the Frozen tab, then drop the saved state
 #   freeze.sh list                 JSON: the frozen spaces on this machine
 #   freeze.sh backup SPACE         copy the Claude transcripts of a frozen space that has no copy yet
 #   freeze.sh version              the version of these commands and their output (a number)
@@ -19,11 +21,18 @@
 # transcript in transcripts/<session>/, and thaw puts a missing transcript back from it. Nothing here freezes or thaws on its own.
 # freeze refuses while an agent in the space is working or blocked.
 #
+# The Frozen tab (version 2): after the programs stop, freeze asks this machine's herdr-app
+# window for a new tab in the space that shows helm's "frozen" part, then closes every pane
+# whose terminal is an idle shell, so nothing runs in a frozen space. The tabs' names go in the
+# state file. Thaw starts each program in a new terminal with the old tab id, which herdr-app
+# puts back in that tab, names the tabs again and closes the Frozen tab. When no herdr-app window
+# runs on this machine, freeze leaves the shells as version 1 did.
+#
 # helm (herdr-helm) carries this script as mods/helm/bin/freeze.sh. Other tools call it by path
 # too, so its commands, arguments and JSON output change only together with them, and VERSION
 # goes up when they do. helm will not freeze or thaw with a script of another version.
 set -uo pipefail
-VERSION=1
+VERSION=2
 
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/space-freeze"
 PERSIST_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-persist/sessions"
@@ -34,6 +43,7 @@ BACKUP="$STATE/transcripts"
 # Typed from a terminal, hc tags a send as a message from that terminal; these are typed by the person.
 unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
 HC=$(command -v hc || echo "$HOME/.local/bin/hc")
+APP=$(command -v herdr-app || echo "$HOME/.local/bin/herdr-app")
 
 die() { jq -cn --arg e "$*" '{error:$e}'; exit 1; }
 SHELLS=" fish bash zsh sh dash nu login "
@@ -205,6 +215,41 @@ stop_one() {
   return 0
 }
 
+# The space as this machine's herdr-app window shows it (tabs, panes), or nothing without a window.
+app_space() { "$APP" ls 2>/dev/null | jq -c --arg s "$1" '.spaces[]? | select(.id == $s and .machine == null)'; }
+app_do() { "$APP" do "$1" "$2" 2>/dev/null; }
+
+# Swap the space's idle shells for one Frozen tab. Only after that tab exists: closing the last
+# pane of a space would close the space.
+hide_shells() {
+  local space=$1 f="$STATE/$1.json" sp tab addr pane
+  sp=$(app_space "$space"); [ -n "$sp" ] || return 0
+  tab=$(app_do tab.new "$(jq -cn --arg s "$space" '{space:$s, name:"Frozen", mod:"helm", props:{part:"frozen", space:$s}, focus:false}')" | jq -r '.tab // empty')
+  [ -n "$tab" ] || return 0
+  jq --argjson sp "$sp" --arg t "$tab" '. + {frozen_tab:$t, tabs:[$sp.tabs[] | {id, name}]}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  while read -r addr pane; do
+    [ -n "$pane" ] && idle_shell "$addr" && app_do pane.close "$(jq -cn --arg p "$pane" '{pane:$p}')" >/dev/null
+  done < <(jq -r '.tabs[].terminals[] | "\(.terminal) \(.pane)"' <<<"$sp")
+  return 0
+}
+
+# After a full thaw: name the tabs again (a terminal comes back into its old tab id, unnamed)
+# and close the Frozen tab.
+show_shells() {
+  local f=$1 tab ids i x
+  tab=$(jq -r '.frozen_tab // empty' "$f"); [ -n "$tab" ] || return 0
+  ids=$(jq -r '[.tabs[]?.id] | join(" ")' "$f")
+  for ((i = 0; i < 25; i++)); do
+    "$APP" ls 2>/dev/null | jq -e --arg ids "$ids" '[.spaces[]?.tabs[]?.id] as $have | ($ids | split(" ") | map(select(. != ""))) - $have | length == 0' >/dev/null && break
+    sleep 0.2
+  done
+  while IFS= read -r x; do
+    app_do tab.rename "$x" >/dev/null
+  done < <(jq -c '.tabs[]? | select((.name // "") != "" and (.name | test("^[0-9]+$") | not)) | {id, name}' "$f")
+  app_do tab.close "$(jq -cn --arg t "$tab" '{id:$t}')" >/dev/null
+  return 0
+}
+
 freeze() {
   local space=$1 name=${2:-} p busy e out=() failed=()
   [ -f "$STATE/$space.json" ] && die "this space is already frozen"
@@ -224,6 +269,7 @@ freeze() {
     printf '%s\n' "${out[@]}" | jq -s --arg s "$space" --arg n "$name" --arg at "$(date -Is)" \
       '{space:$s, name:$n, frozen_at:$at, terminals:[.[] | del(.pid, .claude_pid, .status)]}' > "$STATE/$space.json.tmp" \
       && mv "$STATE/$space.json.tmp" "$STATE/$space.json"
+    hide_shells "$space"
   fi
   jq -cn --argjson n "${#out[@]}" --arg f "${failed[*]:-}" '{frozen:$n, failed:($f | split(" ") | map(select(. != "")))}'
 }
@@ -294,6 +340,7 @@ thaw() {
     for t in $("$HC" ls --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address'); do
       [ -n "$("$HC" get "$t" --json 2>/dev/null | jq -r '.labels["herdr.frozen"] // empty')" ] && "$HC" label "$t" "herdr.frozen=" >/dev/null 2>&1
     done
+    show_shells "$f"
     mv "$f" "$STATE/.thawed-$1-$(date +%Y%m%d-%H%M%S).json"
   else
     printf '%s\n' "${left[@]}" | jq -s --slurpfile old "$f" '$old[0] + {terminals:.}' > "$f.tmp" && mv "$f.tmp" "$f"
@@ -318,5 +365,5 @@ case "${1:-}" in
   backup) backup_space "${2:?space id}" ;;
   list) list ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

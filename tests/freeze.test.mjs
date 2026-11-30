@@ -31,13 +31,13 @@ test("freezeSh runs helm's script on the space's machine and reports its error",
   const calls = [];
   H.exec = async (cmd, args, opts) => {
     calls.push([args[1], args.slice(3), opts.on]);
-    if (args[3] === "version") return { code: 0, stdout: "2\n", stderr: "" };
+    if (args[3] === "version") return { code: 0, stdout: "1\n", stderr: "" };
     return { code: 1, stdout: '{"error":"this space is not frozen"}', stderr: "" };
   };
   await assert.rejects(freezeSh("box", "thaw", "sp1"), /not frozen/);
   assert.match(calls[0][0], /mods\/helm\/bin\/freeze\.sh/);
   assert.equal(calls[0][2], "box");
-  await assert.rejects(checkVersion("box"), /version 2, this helm needs 1/);
+  await assert.rejects(checkVersion("box"), /version 1, this helm needs 2/);
 });
 
 test("a background read drops its result when a freeze happened meanwhile", async () => {

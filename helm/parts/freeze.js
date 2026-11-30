@@ -22,7 +22,7 @@ export const busyOnes = (plan) => programs(plan).filter((e) => e.status === "wor
 export function freezeToast(name, r) {
   return {
     title: `Froze ${name}`,
-    body: r.failed.length ? `${r.frozen} stopped. Could not stop: ${r.failed.join(", ")}.` : `${r.frozen} stopped. Right-click the space and pick Thaw to start them again.`,
+    body: r.failed.length ? `${r.frozen} stopped. Could not stop: ${r.failed.join(", ")}.` : `${r.frozen} stopped. The space shows a Frozen tab: open it and press Enter to thaw.`,
     level: r.failed.length ? "warning" : "success",
   };
 }
@@ -101,7 +101,7 @@ export class Freeze {
     else if (!this.plan) body = div().text_color(t.dim).child("Looking at what runs in this space…");
     else if (!progs.length) body = div().text_color(t.dim).child("Nothing runs in this space: there is nothing to freeze.");
     else body = v_flex().gap(6)
-      .child(div().text_color(t.muted).child("These programs will exit. Their shells and tabs stay. Thaw starts them again in the same panes (Claude Code with --resume)."))
+      .child(div().text_color(t.muted).child("These programs will exit and their shells close. The space then shows one Frozen tab with a Thaw button, which starts them again in the same tabs (Claude Code with --resume)."))
       .child(v_flex().gap(4).p(10).rounded(8).bg(t.background).children(progs.map(row)))
       .when(busy.length > 0, (el) => el.child(div().text_color(t.ansi1).child("An agent here is working or waiting for an answer. Freeze is off until it is idle.")));
     return dialog(t, "freeze", {
