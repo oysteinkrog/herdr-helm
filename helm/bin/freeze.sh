@@ -279,6 +279,21 @@ freeze() {
   jq -cn --argjson n "${#out[@]}" --arg f "${failed[*]:-}" '{frozen:$n, failed:($f | split(" ") | map(select(. != "")))}'
 }
 
+# A new shell for a thawed program, in its old space and tab, named as before when the name is
+# free. Prints its address.
+thaw_shell() {
+  local space=$1 name=$2 tab=$3 cwd=$4 kind=$5 target=""
+  local -a lbl=(--label "herdr.space=$space"); [ -n "$tab" ] && lbl+=(--label "herdr.tab=$tab")
+  [ "$name" = null ] && name=""
+  [ -n "$name" ] && target=$("$HC" run --json --bg --keep --no-parent --name "$name" --cwd "${cwd:-$HOME}" "${lbl[@]}" 2>/dev/null | jq -r '.address // empty')
+  [ -n "$target" ] || target=$("$HC" run --json --bg --keep --no-parent --cwd "${cwd:-$HOME}" "${lbl[@]}" 2>/dev/null | jq -r '.address // empty')
+  [ -n "$target" ] || return 1
+  # The new shell belongs to the frozen space until the program runs in it.
+  "$HC" label "$target" "herdr.frozen=$kind" >/dev/null 2>&1
+  sleep 1
+  echo "$target"
+}
+
 # Start one saved program again: in its terminal when that is still an idle shell of this space,
 # else in a new shell in the same tab.
 # THAW_ADDR is the terminal it used, so a program that stays frozen is saved with its new address.
@@ -301,15 +316,8 @@ thaw_one() {
     idle_shell "$key" || return 1   # someone runs something there now: leave it
     target=$(jq -r .address <<<"$g")
   else
-    local -a lbl=(--label "herdr.space=$space"); [ -n "$tab" ] && lbl+=(--label "herdr.tab=$tab")
-    [ "$name" = null ] && name=""
-    [ -n "$name" ] && target=$("$HC" run --json --bg --keep --no-parent --name "$name" --cwd "${cwd:-$HOME}" "${lbl[@]}" 2>/dev/null | jq -r '.address // empty')
-    [ -n "${target:-}" ] || target=$("$HC" run --json --bg --keep --no-parent --cwd "${cwd:-$HOME}" "${lbl[@]}" 2>/dev/null | jq -r '.address // empty')
-    [ -n "$target" ] || return 1
-    # The new shell belongs to the frozen space until the program runs in it.
-    "$HC" label "$target" "herdr.frozen=$kind" >/dev/null 2>&1
+    target=$(thaw_shell "$space" "$name" "$tab" "$cwd" "$kind") || return 1
     THAW_ADDR=$target
-    sleep 1
   fi
   # The label goes before this returns, so every window shows the space thawed at once.
   "$HC" label "$target" "herdr.frozen=" >/dev/null 2>&1
@@ -318,7 +326,18 @@ thaw_one() {
   # only gets "bash <path>", which reads the same in every shell.
   local run="$STATE/run/$(jq -r '.session // .address' <<<"$e").sh"
   mkdir -p "$STATE/run" && printf '#!/bin/bash\n%s\n' "$resume" > "$run" || { THAW_ERR="cannot write $run"; return 1; }
-  if ! "$HC" send "$target" "bash $(printf %q "$run")" >/dev/null 2>&1; then
+  local sent=0
+  "$HC" send "$target" "bash $(printf %q "$run")" >/dev/null 2>&1 && sent=1
+  # A reused terminal can still read as live while its shell is closing (a freeze followed at
+  # once by a thaw): then the send fails, or the terminal is gone right after. Start a new shell.
+  if [ -z "$THAW_ADDR" ] && { [ "$sent" = 0 ] || { sleep 0.5; [ "$("$HC" get "$target" --json 2>/dev/null | jq -r .state)" != live ]; }; }; then
+    "$HC" label "$target" "herdr.frozen=" >/dev/null 2>&1
+    target=$(thaw_shell "$space" "$name" "$tab" "$cwd" "$kind") || { THAW_ERR="no new terminal after $target closed"; return 1; }
+    THAW_ADDR=$target
+    "$HC" label "$target" "herdr.frozen=" >/dev/null 2>&1
+    sent=0; "$HC" send "$target" "bash $(printf %q "$run")" >/dev/null 2>&1 && sent=1
+  fi
+  if [ "$sent" = 0 ]; then
     "$HC" label "$target" "herdr.frozen=$kind" >/dev/null 2>&1
     THAW_ADDR=$target
     THAW_ERR="hc send to $target failed"
