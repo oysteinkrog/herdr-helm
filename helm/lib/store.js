@@ -28,6 +28,9 @@ export const FOREIGN = {
   layout: "layout",
   sidebarWidth: "sidebar.width",
   sidebarCollapsed: "sidebar.collapsed",
+  // Scheduled agents' status by space (engines/schedule.js); the krog layout's space-folders
+  // keeps the same mirror under this key.
+  schedule: "agent-schedule.spaces",
 };
 
 export const PREF_DEFAULTS = {

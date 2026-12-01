@@ -163,7 +163,7 @@ export class Spaces {
     const g = this.git.git[where(w, this.ps)] ?? null;
     const tl = g ? tail(g, w.name) : null;
     // A scheduled agent's space: a clock and its state or next run (engines/schedule.js).
-    const sched = (this.scheduled ?? scheduledSpaces(terminals())).get(w.id);
+    const sched = (this.scheduled ?? scheduledSpaces(terminals(), read(FOREIGN.schedule, {}))).get(w.id);
     return v_flex().relative().id(it.key).pl(indent(folder, nested)).pr(8).h(22).flex_none().justify_center().rounded(6)
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(hoverBg(t, "chrome"))))
@@ -238,7 +238,7 @@ export class Spaces {
     const rail = narrow();
     this.ps = panes();
     const { items, hiddenFrozen } = liveList();
-    this.scheduled = scheduledSpaces(terminals());
+    this.scheduled = scheduledSpaces(terminals(), read(FOREIGN.schedule, {}));
     const colors = shared(FOREIGN.spaceColors) ?? {};
     const hiding = Boolean(prefs().hideFrozen);
     const killed = read(KEYS.killed, []).length;

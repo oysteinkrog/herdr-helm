@@ -11,6 +11,7 @@ import { NewSpaces, spaceLabels } from "./order.js";
 import { liveList, assignColors } from "./live.js";
 import { loadAll } from "../freeze.js";
 import { loadKilled } from "../kill.js";
+import { loadStatus, scheduledSpaces, scheduleActions } from "../schedule.js";
 import { localId } from "../../lib/names.js";
 
 export class SpacesEngine {
@@ -22,6 +23,9 @@ export class SpacesEngine {
     cx.timer.every(15000, (cx) => this.folders(cx));
     this.frozen(cx);
     cx.timer.every(60000, (cx) => this.frozen(cx));
+    this.idle = new Set();
+    this.scheduled(cx);
+    cx.timer.every(15000, (cx) => this.scheduled(cx));
     cx.spawn(async (cx) => {
       try {
         for (;;) { const got = await watchFolder(`${home()}/.local/state/space-freeze`); if (!got?.length) break; this.frozen(cx); }
@@ -57,6 +61,18 @@ export class SpacesEngine {
   frozen(cx) {
     cx.spawn(async () => { await loadAll(read(KEYS.machines, []).map((m) => m.name)).catch(() => null); });
     this.killed(cx);
+  }
+
+  // Scheduled spaces: read every machine's agent-schedule, then keep one Scheduled tab in each
+  // and close the agent's shell between runs (engines/schedule.js).
+  scheduled(cx) {
+    cx.spawn(async () => {
+      await loadStatus(read(KEYS.machines, []).map((m) => m.name)).catch(() => null);
+      const sched = scheduledSpaces(terminals(), read(FOREIGN.schedule, {}));
+      const { actions, idle } = scheduleActions(spaces(), panes(), terminals(), sched, this.idle);
+      this.idle = idle;
+      for (const a of actions) run(a.type, a.args);
+    });
   }
 
   killed(cx) {

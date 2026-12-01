@@ -10,6 +10,7 @@ import { FolderEdit } from "./folder-edit.js";
 import { SpaceMenu } from "./space-menu.js";
 import { Freeze, Thaw } from "./freeze.js";
 import { Frozen } from "./frozen.js";
+import { Scheduled } from "./scheduled.js";
 import { Kill, Killed } from "./kill.js";
 import { Asks } from "./asks.js";
 import { Tabbar } from "./tabbar.js";
@@ -28,6 +29,7 @@ export const PARTS = {
   freeze: Freeze,
   thaw: Thaw,
   frozen: Frozen,
+  scheduled: Scheduled,
   kill: Kill,
   killed: Killed,
   asks: Asks,
