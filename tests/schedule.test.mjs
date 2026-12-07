@@ -128,3 +128,11 @@ test("scheduleActions adds a space's tab at most once every 5 minutes", () => {
   assert.equal(scheduleActions(sp, [], [], sched, new Set(), t0 + 60_000).actions.length, 0);
   assert.equal(scheduleActions(sp, [], [], sched, new Set(), t0 + 6 * 60_000).actions.length, 1);
 });
+
+test("wakeLine shows a frozen space's next wakeup", async () => {
+  const { wakeLine } = await import("../helm/parts/frozen.js");
+  const now = new Date(2026, 11, 7, 9, 0);
+  assert.equal(wakeLine(null, now), "");
+  assert.match(wakeLine(new Date(2026, 11, 7, 10, 5).getTime() / 1000, now), / at 10:05,/);
+  assert.match(wakeLine(new Date(2026, 11, 11, 8, 0).getTime() / 1000, now), / at fri 08:00,/);
+});

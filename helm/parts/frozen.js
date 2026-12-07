@@ -8,11 +8,22 @@ import { theme, spaces, notify, shared, setShared } from "herdr";
 import { placeholder } from "./placeholder.js";
 import { freezeSh, checkVersion, refresh, mark } from "../engines/freeze.js";
 import { when } from "../engines/kill.js";
+import { when as clockWhen } from "../engines/schedule.js";
 import { thawToast } from "./freeze.js";
 import { localId } from "../lib/names.js";
 
 // The space-freeze mod's mirror (the krog layout's sidebar), keyed like helm's.
 const KROG_MIRROR = "space-freeze.frozen";
+
+// The space's own next wakeup (freeze.sh saves wake_at, epoch seconds, from a /loop wakeup or a
+// session cron job; a timer in Oystein's dotfiles thaws it then): "17:00" today, else "fri 08:00".
+export function wakeLine(wakeAt, now = new Date()) {
+  if (typeof wakeAt !== "number" || !Number.isFinite(wakeAt)) return "";
+  const d = new Date(wakeAt * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `It wakes for its next /loop or cron job at ${clockWhen(stamp, now)}, and freezes again after.`;
+}
 
 export class Frozen {
   static sample = { space: "sp-sample" };
@@ -81,7 +92,7 @@ export class Frozen {
     const title = !s ? "This space is gone" : frozen ? `${s.name} is frozen` : `${s.name} is not frozen`;
     const sub = !s ? "" : !frozen ? "It was thawed. Close this tab."
       : this.result ? `${this.result.thawed} started again, ${this.result.left} could not start. Thaw again to retry.`
-      : [what, "Nothing runs here. Thaw starts the programs again (Claude Code with --resume)."].filter(Boolean).join(" ");
+      : [what, wakeLine(this.state?.wake_at), "Nothing runs here. Thaw starts the programs again (Claude Code with --resume)."].filter(Boolean).join(" ");
     return placeholder(t, {
       id: "frozen", handle: this.handle, iconName: "snowflake", iconColor: t.ansi4, title, lines: [sub], error: this.error,
       button: Boolean(s) && frozen ? {
