@@ -19,6 +19,13 @@
 # State: ~/.local/state/space-freeze/<SPACE>.json, one file per frozen space. It survives reboots
 # and core restarts; only `thaw` removes it. Freeze also keeps a reflink copy of each Claude
 # transcript in transcripts/<session>/, and thaw puts a missing transcript back from it. Nothing here freezes or thaws on its own.
+#
+# Wakeups: freeze saves when each Claude has something to do on its own (a /loop wakeup or a
+# session-only cron job, from claude-persist-resume.py) as wake_at, in epoch seconds, and the
+# earliest as the space's wake_at (null for none; `list` shows it). Thaw makes the resume command
+# again at thaw time, so its prompt runs a wakeup that is due and re-arms one that is not.
+# Oystein's dotfiles wake a space at its wake_at (space-wake --due, every minute); a thaw or kill
+# removes the state file, and with it the wakeup.
 # freeze refuses while an agent in the space is working or blocked.
 #
 # The Frozen tab (version 2): after the programs stop, freeze asks this machine's herdr-app
@@ -37,6 +44,7 @@ VERSION=2
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/space-freeze"
 PERSIST_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-persist/sessions"
 PERSIST_SH="$HOME/.claude/hooks/claude-persist.sh"
+RESUME_PY="$HOME/.claude/hooks/claude-persist-resume.py"
 CLAUDE_SESSIONS="$HOME/.claude/sessions"
 PROJECTS="$HOME/.claude/projects"
 BACKUP="$STATE/transcripts"
@@ -67,6 +75,7 @@ claude_pid() {
 # One terminal (hc get JSON on stdin is not used: pass the address) as a plan entry.
 describe() {
   local addr=$1 g fgpid tpid fgname kind="program" sid="" resume="" entry="" cpid cwd status app argv
+  local persist=null wake=null tr
   g=$("$HC" get "$addr" --json 2>/dev/null) || return 0
   [ "$(jq -r .state <<<"$g")" = live ] || return 0
   fgpid=$(jq -r '.foreground.pid // empty' <<<"$g"); tpid=$(jq -r '.pid // empty' <<<"$g")
@@ -99,6 +108,15 @@ describe() {
       # Without the resume prompt: a frozen session was idle, it waits for the person.
       resume=$(jq '.status = "idle"' "$entry" > "$STATE/.entry.$$" && bash "$PERSIST_SH" resume-cmd "$STATE/.entry.$$" 2>/dev/null)
       rm -f "$STATE/.entry.$$"
+      # Kept, so thaw makes the command again then: its prompt says how long a /loop has left.
+      persist=$(jq -c '.status = "idle"' "$entry" 2>/dev/null || echo null)
+    fi
+    # When the session has something to do on its own (a /loop wakeup or a session cron job):
+    # a timer wakes the space then (space-wake --due).
+    tr=$(transcript_of "$sid" 2>/dev/null)
+    if [ -n "$tr" ] && [ -f "$RESUME_PY" ]; then
+      wake=$(python3 "$RESUME_PY" "$tr" wake 2>/dev/null | jq -c '.wake_at // null' 2>/dev/null)
+      [ -n "$wake" ] || wake=null
     fi
     [ -n "$resume" ] || { [ -n "$sid" ] && resume="cd $(printf %q "$cwd") && claude --resume $(printf %q "$sid")"; }
   elif [ "$app" = codex ] || [ "$(basename "$(jq -r '.[0] // ""' <<<"$argv")")" = codex ]; then
@@ -110,10 +128,11 @@ describe() {
     while IFS= read -r a; do resume+=" $(printf %q "$a")"; done < <(jq -r '.[]' <<<"$argv")
   fi
   jq -cn --argjson g "$g" --arg kind "$kind" --arg sid "$sid" --arg resume "$resume" --arg cwd "$cwd" \
-    --argjson argv "$argv" --arg cpid "${cpid:-}" --arg pid "$fgpid" '{address:$g.address, name:$g.name, kind:$kind,
+    --argjson argv "$argv" --arg cpid "${cpid:-}" --arg pid "$fgpid" --argjson persist "$persist" --argjson wake "$wake" \
+    '{address:$g.address, name:$g.name, kind:$kind,
       status:($g.status.state // null), tab:($g.labels["herdr.tab"] // null), cwd:$cwd, argv:$argv,
       session:(if $sid == "" then null else $sid end), resume:$resume, pid:($pid|tonumber),
-      claude_pid:(if $cpid == "" then null else ($cpid|tonumber) end)}'
+      claude_pid:(if $cpid == "" then null else ($cpid|tonumber) end), persist:$persist, wake_at:$wake}'
 }
 
 # Where Claude keeps a session's transcript. Fails when there is none.
@@ -272,7 +291,8 @@ freeze() {
   done < <(jq -c '.terminals[] | select(.kind != "shell")' <<<"$p")
   if [ ${#out[@]} -gt 0 ]; then
     printf '%s\n' "${out[@]}" | jq -s --arg s "$space" --arg n "$name" --arg at "$(date -Is)" \
-      '{space:$s, name:$n, frozen_at:$at, terminals:[.[] | del(.pid, .claude_pid, .status)]}' > "$STATE/$space.json.tmp" \
+      '{space:$s, name:$n, frozen_at:$at, wake_at:([.[].wake_at // empty] | min),
+        terminals:[.[] | del(.pid, .claude_pid, .status)]}' > "$STATE/$space.json.tmp" \
       && mv "$STATE/$space.json.tmp" "$STATE/$space.json"
     hide_shells "$space"
   fi
@@ -309,6 +329,14 @@ thaw_one() {
   fi
   name=$(jq -r .name <<<"$e"); tab=$(jq -r '.tab // empty' <<<"$e"); cwd=$(jq -r '.cwd // empty' <<<"$e")
   resume=$(jq -r .resume <<<"$e")
+  # Made again now, so a /loop's prompt counts from now.
+  if [ "$(jq -r '.persist // empty | type' <<<"$e")" = object ] && [ -f "$PERSIST_SH" ]; then
+    local fresh
+    jq '.persist' <<<"$e" > "$STATE/.entry.$$"
+    fresh=$(bash "$PERSIST_SH" resume-cmd "$STATE/.entry.$$" 2>/dev/null)
+    rm -f "$STATE/.entry.$$"
+    [ -n "$fresh" ] && resume=$fresh
+  fi
   # By name (herdr-app terminals have none), else by address: hc keeps both across a core restart.
   local key=$name; [ "$key" = null ] || [ -z "$key" ] && key=$(jq -r .address <<<"$e")
   if g=$("$HC" get "$key" --json 2>/dev/null) && [ "$(jq -r .state <<<"$g")" = live ] \
@@ -378,7 +406,7 @@ list() {
   local f
   for f in "$STATE"/*.json; do
     [ -e "$f" ] || continue
-    jq -c '{space, name, frozen_at, count:(.terminals | length), addresses:[.terminals[].address]}' "$f"
+    jq -c '{space, name, frozen_at, wake_at:(.wake_at // null), count:(.terminals | length), addresses:[.terminals[].address]}' "$f"
   done | jq -s .
 }
 
