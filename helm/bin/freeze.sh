@@ -143,6 +143,33 @@ transcript_of() {
   return 1
 }
 
+# Work a Claude runs in the background that a freeze would lose: a background shell or Monitor
+# (a shell child of the Claude process; MCP servers are not shells), a background subagent that
+# has not finished, or a workflow that has not ended. Prints why, or nothing. A subagent or
+# workflow counts only while its files changed in the last 10 minutes (older ones were cut off by
+# an earlier restart). FREEZE_FORCE=1 freezes anyway.
+background_work() {
+  local cpid=$1 sid=$2 tr dir f n=0
+  [ "${FREEZE_FORCE:-0}" = 1 ] && return 0
+  if [ -n "$cpid" ] && ps -o comm= --ppid "$cpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|inotifywait|watch)$'; then
+    echo "a background shell or Monitor"; return 0
+  fi
+  tr=$(transcript_of "$sid") || return 0
+  dir=${tr%.jsonl}
+  for f in "$dir"/subagents/*.meta.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r '.finished // false' "$f" 2>/dev/null)" = true ] && continue
+    [ -n "$(find "${f%.meta.json}.jsonl" -mmin -10 2>/dev/null)" ] && n=$((n + 1))
+  done
+  [ $n -eq 0 ] || { echo "$n background subagent(s) still running"; return 0; }
+  for f in "$dir"/workflows/wf_*.json; do
+    [ -f "$f" ] || continue
+    case $(jq -r '.status // "running"' "$f" 2>/dev/null) in completed|failed|cancelled|canceled|killed|stopped|error) continue ;; esac
+    [ -n "$(find "$dir/workflows" -newermt '-10 minutes' 2>/dev/null | head -1)" ] && { echo "a workflow still running"; return 0; }
+  done
+  return 0
+}
+
 # Compact before freeze. Every thaw starts with a cold prompt cache and writes the whole context
 # again at 2x the input price, so a big context that will be thawed again (a /loop wakeup, a
 # session cron job or an open /goal) is compacted first: about 740k tokens per thaw at 370k
@@ -348,6 +375,11 @@ freeze() {
   busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
+  local bg=() why who cpid sid
+  while IFS=$'\t' read -r who cpid sid; do
+    why=$(background_work "$cpid" "$sid"); [ -z "$why" ] || bg+=("$who ($why)")
+  done < <(jq -r '.terminals[] | select(.kind == "claude") | [(.name // .address), (.claude_pid // ""), (.session // "")] | @tsv' <<<"$p")
+  [ ${#bg[@]} -eq 0 ] || die "not frozen: a freeze would lose background work: ${bg[*]} (FREEZE_FORCE=1 freezes anyway)"
   local why who compacted=() nocompact=()
   COMPACT_DEADLINE=$(( $(date +%s) + COMPACT_WAIT ))
   while IFS= read -r e; do
