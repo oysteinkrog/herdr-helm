@@ -143,6 +143,57 @@ transcript_of() {
   return 1
 }
 
+# Compact before freeze. Every thaw starts with a cold prompt cache and writes the whole context
+# again at 2x the input price, so a big context that will be thawed again (a /loop wakeup, a
+# session cron job or an open /goal) is compacted first: about 740k tokens per thaw at 370k
+# becomes about 80k at 40k. Only while the cache is still warm (last turn under 50 minutes ago):
+# then the compaction reads the context at 0.1x. FREEZE_COMPACT=0 turns it off.
+COMPACT_MIN=${FREEZE_COMPACT_MIN:-150000}
+COMPACT_WARM=${FREEZE_COMPACT_WARM:-3000}
+COMPACT_WAIT=${FREEZE_COMPACT_WAIT:-600}
+
+# The context size of a transcript's last turn, in tokens.
+context_tokens() {
+  local t  # tac ends on SIGPIPE when grep stops, so the pipeline's own status means nothing
+  t=$(tac "$1" 2>/dev/null | grep -m1 '"usage"' | jq '.message.usage // {} |
+    (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)' 2>/dev/null)
+  echo "${t:-0}"
+}
+
+# Why one plan entry should be compacted before it stops, or nothing.
+compact_reason() {
+  local e=$1 tr tok age goal wake
+  [ "${FREEZE_COMPACT:-1}" != 0 ] || return 0
+  [ "$(jq -r .kind <<<"$e")" = claude ] || return 0
+  tr=$(transcript_of "$(jq -r '.session // empty' <<<"$e")") || return 0
+  age=$(( $(date +%s) - $(stat -c %Y "$tr") )); [ "$age" -lt "$COMPACT_WARM" ] || return 0
+  tok=$(context_tokens "$tr"); [ "${tok:-0}" -gt "$COMPACT_MIN" ] || return 0
+  wake=$(jq -r '.wake_at // empty' <<<"$e")
+  goal=$([ -f "$RESUME_PY" ] && python3 "$RESUME_PY" "$tr" wake 2>/dev/null | jq -r '.goal // empty')
+  [ -n "$wake$goal" ] || return 0
+  echo "$tok tokens, $([ -n "$wake" ] && echo "a wakeup" || echo "an open /goal")"
+}
+
+# Type /compact into the Claude and wait until its transcript has a new compact boundary and it
+# no longer works. hc send waits for a draft the person is typing; freeze has already checked
+# that no agent in the space is working or blocked. Fails after COMPACT_WAIT seconds, or when
+# the session has not started working a minute after the send; the freeze then goes on without it.
+compact_one() {
+  local e=$1 addr tr n0 st i seen=0
+  addr=$(jq -r .address <<<"$e")
+  tr=$(transcript_of "$(jq -r .session <<<"$e")") || return 1
+  n0=$(grep -c '"subtype":"compact_boundary"' "$tr")
+  timeout 120 "$HC" send "$addr" "/compact" >/dev/null 2>&1 || return 1
+  for ((i = 0; i < COMPACT_WAIT / 2; i++)); do
+    sleep 2
+    st=$("$HC" get "$addr" --json 2>/dev/null | jq -r '.status.state // empty')
+    [ "$st" = working ] && seen=1
+    [ "$st" != working ] && [ "$(grep -c '"subtype":"compact_boundary"' "$tr")" -gt "$n0" ] && return 0
+    [ $seen = 0 ] && [ $i -ge 30 ] && return 1
+  done
+  return 1
+}
+
 # Freeze keeps a copy of each Claude transcript and its session folder, as a reflink, so it uses
 # no disk until the original changes. Why: on 2026-11-20 a frozen session's transcript was
 # deleted while it was frozen (not by helm), and its thaw ended in "No conversation found".
@@ -282,6 +333,19 @@ freeze() {
   busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
+  local why who compacted=() nocompact=()
+  while IFS= read -r e; do
+    why=$(compact_reason "$e"); [ -n "$why" ] || continue
+    who=$(jq -r '.name // .address' <<<"$e")
+    if compact_one "$e"; then compacted+=("$who"); echo "freeze.sh: compacted $who ($why)" >&2
+    else nocompact+=("$who"); echo "freeze.sh: could not compact $who ($why); freezing it as it is" >&2; fi
+  done < <(jq -c '.terminals[]' <<<"$p")
+  # Again after a compaction: the plan is read fresh, and someone may have started a turn meanwhile.
+  if [ ${#compacted[@]} -gt 0 ] || [ ${#nocompact[@]} -gt 0 ]; then
+    p=$(plan "$space") || exit 1
+    busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
+    [ -z "$busy" ] || die "not frozen: still busy after compacting: $busy"
+  fi
   while IFS= read -r e; do
     if stop_one "$e"; then
       "$HC" label "$(jq -r .address <<<"$e")" "herdr.frozen=$(jq -r .kind <<<"$e")" >/dev/null 2>&1
@@ -297,7 +361,8 @@ freeze() {
       && mv "$STATE/$space.json.tmp" "$STATE/$space.json"
     hide_shells "$space"
   fi
-  jq -cn --argjson n "${#out[@]}" --arg f "${failed[*]:-}" '{frozen:$n, failed:($f | split(" ") | map(select(. != "")))}'
+  jq -cn --argjson n "${#out[@]}" --arg f "${failed[*]:-}" --args '{frozen:$n, failed:($f | split(" ") | map(select(. != ""))),
+    compacted:$ARGS.positional}' "${compacted[@]}"
 }
 
 # A new shell for a thawed program, in its old space and tab, named as before when the name is

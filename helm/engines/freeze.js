@@ -49,9 +49,10 @@ export function mergeList(mirror, machine, list) {
   return out;
 }
 
-// freeze.sh on a machine; resolves with its JSON output or throws with its error.
+// freeze.sh on a machine; resolves with its JSON output or throws with its error. Freeze may
+// first compact a big Claude context (a minute or more), so it gets 15 minutes.
 export async function freezeSh(machine, ...args) {
-  const r = await exec("bash", ["-c", `bash ${scriptFor(machine)} "$@"`, "freeze.sh", ...args], { on: machine, timeout: 120000 });
+  const r = await exec("bash", ["-c", `bash ${scriptFor(machine)} "$@"`, "freeze.sh", ...args], { on: machine, timeout: args[0] === "freeze" ? 900000 : 120000 });
   if (args[0] === "version") {
     if (r.code !== 0) throw new Error(`helm is not installed on ${machine ?? "this computer"}: no freeze.sh there`);
     return r.stdout.trim();
