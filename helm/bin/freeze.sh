@@ -114,7 +114,8 @@ describe() {
     # When the session has something to do on its own (a /loop wakeup or a session cron job):
     # a timer wakes the space then (space-wake --due).
     tr=$(transcript_of "$sid" 2>/dev/null)
-    if [ -n "$tr" ] && [ -f "$RESUME_PY" ]; then
+    # Only with the saved entry: without it, thaw has no prompt to run the wakeup with.
+    if [ -n "$tr" ] && [ -f "$RESUME_PY" ] && [ "$persist" != null ]; then
       wake=$(python3 "$RESUME_PY" "$tr" wake 2>/dev/null | jq -c '.wake_at // null' 2>/dev/null)
       [ -n "$wake" ] || wake=null
     fi
