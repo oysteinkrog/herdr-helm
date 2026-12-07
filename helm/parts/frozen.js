@@ -22,7 +22,7 @@ export function wakeLine(wakeAt, now = new Date()) {
   const d = new Date(wakeAt * 1000);
   const p = (n) => String(n).padStart(2, "0");
   const stamp = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  return `It wakes for its next /loop or cron job at ${clockWhen(stamp, now)}, and freezes again after.`;
+  return `It wakes for its next /loop or cron job at ${clockWhen(stamp, now)}, and freezes again after it if the next one is at least 55 minutes away.`;
 }
 
 export class Frozen {

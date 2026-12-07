@@ -150,46 +150,61 @@ transcript_of() {
 # then the compaction reads the context at 0.1x. FREEZE_COMPACT=0 turns it off.
 COMPACT_MIN=${FREEZE_COMPACT_MIN:-150000}
 COMPACT_WARM=${FREEZE_COMPACT_WARM:-3000}
+# All compaction in one freeze ends by then (seconds), so the stop phase always fits in helm's
+# 15 minutes.
 COMPACT_WAIT=${FREEZE_COMPACT_WAIT:-600}
+COMPACT_DEADLINE=0
 
-# The context size of a transcript's last turn, in tokens.
-context_tokens() {
-  local t  # tac ends on SIGPIPE when grep stops, so the pipeline's own status means nothing
-  t=$(tac "$1" 2>/dev/null | grep -m1 '"usage"' | jq '.message.usage // {} |
-    (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)' 2>/dev/null)
-  echo "${t:-0}"
+# The last model turn of a transcript: "<context tokens> <epoch seconds>", or nothing. Taken from
+# the newest assistant record with usage, not the file time (other records are appended too), or
+# from a newer compact boundary (its size after compacting).
+last_turn() {
+  local t  # tac ends on SIGPIPE when head stops, so the pipeline's own status means nothing
+  t=$(tac "$1" 2>/dev/null | grep -E '"usage"|"subtype":"compact_boundary"' | head -50 | jq -r '
+    if .subtype == "compact_boundary" then (.compactMetadata.postTokens // 0)
+    elif .type == "assistant" and (.message.usage | type) == "object" then
+      .message.usage | (.input_tokens // 0) + (.cache_read_input_tokens // 0) + (.cache_creation_input_tokens // 0)
+    else empty end as $tok | "\($tok) \(.timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate)"' 2>/dev/null | head -1)
+  echo "$t"
 }
 
 # Why one plan entry should be compacted before it stops, or nothing.
 compact_reason() {
-  local e=$1 tr tok age goal wake
+  local e=$1 tr tok at goal wake now
   [ "${FREEZE_COMPACT:-1}" != 0 ] || return 0
   [ "$(jq -r .kind <<<"$e")" = claude ] || return 0
   tr=$(transcript_of "$(jq -r '.session // empty' <<<"$e")") || return 0
-  age=$(( $(date +%s) - $(stat -c %Y "$tr") )); [ "$age" -lt "$COMPACT_WARM" ] || return 0
-  tok=$(context_tokens "$tr"); [ "${tok:-0}" -gt "$COMPACT_MIN" ] || return 0
-  wake=$(jq -r '.wake_at // empty' <<<"$e")
-  goal=$([ -f "$RESUME_PY" ] && python3 "$RESUME_PY" "$tr" wake 2>/dev/null | jq -r '.goal // empty')
+  read -r tok at <<<"$(last_turn "$tr")"; now=$(date +%s)
+  [ -n "$at" ] && [ $((now - at)) -lt "$COMPACT_WARM" ] || return 0
+  [ "${tok:-0}" -gt "$COMPACT_MIN" ] || return 0
+  wake=$(jq -r '.wake_at // empty | floor' <<<"$e")
+  # A wakeup due within 10 minutes could fall inside the compaction and be taken as done.
+  [ -z "$wake" ] || [ "$wake" -gt $((now + 600)) ] || return 0
+  goal=$([ -f "$RESUME_PY" ] && python3 "$RESUME_PY" "$tr" wake 2>/dev/null | jq -r 'if .goal then "yes" else empty end')
   [ -n "$wake$goal" ] || return 0
   echo "$tok tokens, $([ -n "$wake" ] && echo "a wakeup" || echo "an open /goal")"
 }
 
 # Type /compact into the Claude and wait until its transcript has a new compact boundary and it
-# no longer works. hc send waits for a draft the person is typing; freeze has already checked
-# that no agent in the space is working or blocked. Fails after COMPACT_WAIT seconds, or when
-# the session has not started working a minute after the send; the freeze then goes on without it.
+# no longer works. hc send waits for a draft the person is typing. Checks just before the send
+# that the session is still idle (another one may have been compacting meanwhile). Fails at
+# COMPACT_DEADLINE, or when the session has not started working a minute after the send; the
+# freeze then goes on without it.
 compact_one() {
-  local e=$1 addr tr n0 st i seen=0
+  local e=$1 addr tr n0 st seen=0 t0
   addr=$(jq -r .address <<<"$e")
   tr=$(transcript_of "$(jq -r .session <<<"$e")") || return 1
+  case $("$HC" get "$addr" --json 2>/dev/null | jq -r '.status.state // empty') in idle|done) ;; *) return 1 ;; esac
+  [ $((COMPACT_DEADLINE - $(date +%s))) -gt 60 ] || return 1
   n0=$(grep -c '"subtype":"compact_boundary"' "$tr")
-  timeout 120 "$HC" send "$addr" "/compact" >/dev/null 2>&1 || return 1
-  for ((i = 0; i < COMPACT_WAIT / 2; i++)); do
+  timeout $((COMPACT_DEADLINE - $(date +%s))) "$HC" send "$addr" "/compact" >/dev/null 2>&1 || return 1
+  t0=$(date +%s)
+  while [ "$(date +%s)" -lt "$COMPACT_DEADLINE" ]; do
     sleep 2
     st=$("$HC" get "$addr" --json 2>/dev/null | jq -r '.status.state // empty')
     [ "$st" = working ] && seen=1
     [ "$st" != working ] && [ "$(grep -c '"subtype":"compact_boundary"' "$tr")" -gt "$n0" ] && return 0
-    [ $seen = 0 ] && [ $i -ge 30 ] && return 1
+    [ $seen = 0 ] && [ $(($(date +%s) - t0)) -ge 60 ] && return 1
   done
   return 1
 }
@@ -334,6 +349,7 @@ freeze() {
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
   local why who compacted=() nocompact=()
+  COMPACT_DEADLINE=$(( $(date +%s) + COMPACT_WAIT ))
   while IFS= read -r e; do
     why=$(compact_reason "$e"); [ -n "$why" ] || continue
     who=$(jq -r '.name // .address' <<<"$e")
@@ -461,7 +477,7 @@ thaw() {
     show_shells "$f"
     mv "$f" "$STATE/.thawed-$1-$(date +%Y%m%d-%H%M%S).json"
   else
-    printf '%s\n' "${left[@]}" | jq -s --slurpfile old "$f" '$old[0] + {terminals:.}' > "$f.tmp" && mv "$f.tmp" "$f"
+    printf '%s\n' "${left[@]}" | jq -s --slurpfile old "$f" '$old[0] + {terminals:., wake_at:([.[].wake_at // empty] | min)}' > "$f.tmp" && mv "$f.tmp" "$f"
   fi
   printf '%s\n' "${errs[@]}" | jq -cR --argjson n "$n" --argjson l "${#left[@]}" -s \
     '{thawed:$n, left:$l, errors:(split("\n") | map(select(. != "")))}'
@@ -476,10 +492,16 @@ list() {
   done | jq -s .
 }
 
+# One freeze or thaw of a space at a time (helm, space-wake and a person may all try at once).
+lock() {
+  mkdir -p "$STATE"; exec 9>"$STATE/.lock-$1"
+  flock -w 900 9 || die "another freeze or thaw of this space is still running"
+}
+
 case "${1:-}" in
   plan) plan "${2:?space id}" ;;
-  freeze) mkdir -p "$STATE"; freeze "${2:?space id}" "${3:-}" ;;
-  thaw) thaw "${2:?space id}" ;;
+  freeze) lock "${2:?space id}"; freeze "$2" "${3:-}" ;;
+  thaw) lock "${2:?space id}"; thaw "$2" ;;
   backup) backup_space "${2:?space id}" ;;
   list) list ;;
   version) echo "$VERSION" ;;
