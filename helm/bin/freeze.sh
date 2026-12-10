@@ -251,17 +251,24 @@ describe() {
   argv=$(jq -c '.foreground.argv // []' <<<"$g")
   # herdr-app starts programs as `fish -ic 'command X; exec fish -i'`: then the foreground is that
   # shell and the program is its child. A shell with no child runs nothing: it stays as it is.
-  # An interactive shell started without -c: its children outside the foreground process group
-  # run in the background (`cmd &`, also next to a program in the foreground). They are jobs of
-  # the terminal, not a program to stop and start again.
-  local bgjobs='[]' interactive=1 fgpg p
-  tr '\0' '\n' < "/proc/$tpid/cmdline" 2>/dev/null | tail -n +2 | grep -qE '^-[a-z]*c[a-z]*$' && interactive=0
-  if [ $interactive = 1 ] && [ -n "$tpid" ] && [ -n "$fgpid" ]; then
+  # An interactive shell (a shell whose arguments are only options, none of them -c or
+  # --command: not `fish -ic '...'`, not `bash script.sh`): its children outside the foreground
+  # process group run in the background (`cmd &`, also next to a program in the foreground).
+  # They are jobs of the terminal, not a program to stop and start again.
+  local bgjobs='[]' interactive=0 fgpg p a tcomm
+  tcomm=$(cat "/proc/$tpid/comm" 2>/dev/null)
+  if [ -n "$tpid" ] && [[ "$SHELLS" == *" ${tcomm#-} "* ]]; then
+    interactive=1
+    while IFS= read -r a; do
+      [ -n "$a" ] || continue
+      if [ "$a" = --command ] || [[ "$a" =~ ^-[a-zA-Z]*c[a-zA-Z]*$ ]] || [[ "$a" != -* ]]; then interactive=0; break; fi
+    done < <(tr '\0' '\n' < "/proc/$tpid/cmdline" 2>/dev/null | tail -n +2)
+  fi
+  if [ $interactive = 1 ] && [ -n "$fgpid" ]; then
     fgpg=$(ps -o pgid= -p "$fgpid" 2>/dev/null | tr -d ' ')
-    [ "$fgpid" = "$tpid" ] && fgpg=$(ps -o pgid= -p "$tpid" 2>/dev/null | tr -d ' ')
     bgjobs=$(for p in $(pgrep -P "$tpid"); do
       [ "$p" = "$fgpid" ] && continue
-      [ "$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')" = "$fgpg" ] && [ "$fgpid" != "$tpid" ] && continue
+      [ "$fgpid" != "$tpid" ] && [ "$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')" = "$fgpg" ] && continue
       echo "$(cat "/proc/$p/comm" 2>/dev/null) ($p)"
     done | jq -R . | jq -sc 'map(select(. != ""))')
   fi

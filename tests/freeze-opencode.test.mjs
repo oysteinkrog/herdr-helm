@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 const SCRIPT = new URL("../helm/bin/freeze.sh", import.meta.url).pathname;
 const kids = [];
-after(() => { for (const k of kids) { try { k.kill("SIGKILL"); } catch {} } });
+after(() => { for (const k of kids) { try { process.kill(-k.pid, "SIGKILL"); } catch {} try { k.kill("SIGKILL"); } catch {} } });
 
 const hasSqlite = (() => { try { execFileSync("sqlite3", ["-version"]); return true; } catch { return false; } })();
 
@@ -146,4 +146,18 @@ test("--model=X and --agent=X are kept in the resume command", async () => {
   await new Promise((r) => setTimeout(r, 200));
   writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", oc.pid) }));
   assert.match(run("plan", "sp1").terminals[0].resume, /opencode --model=opencode\/big-pickle --agent plan -s ses_k$/);
+});
+
+test("a bash that runs a script is not an interactive shell: its child is the program, not a job", async () => {
+  const { home, run } = setup({});
+  writeFileSync(join(home, "wrap.sh"), `#!/bin/bash\n"${join(home, "oc", "opencode")}" -s ses_wrapped\n`);
+  fakeOpencode(home, []).kill("SIGKILL"); // makes the fake opencode program
+  const w = spawn("bash", [join(home, "wrap.sh")], { cwd: home, stdio: "ignore", detached: true });
+  kids.push(w);
+  await new Promise((r) => setTimeout(r, 300));
+  writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", w.pid, "bash") }));
+  const p = run("plan", "sp1");
+  assert.deepEqual(p.jobs, []);
+  assert.equal(p.terminals[0].kind, "opencode");
+  assert.equal(p.terminals[0].session, "ses_wrapped");
 });
