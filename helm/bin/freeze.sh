@@ -322,7 +322,9 @@ describe() {
       | (map(split("/")[-1] | test("^opencode(\\.exe)?$")) | index(true)) as $i | if $i then .[$i:] else ["opencode"] + .[1:] end')
     cwd=$(readlink "/proc/$ocpid/cwd")
     sid=$(opencode_session "$ocpid" "$cwd" "$argv")
-    status=$(opencode_status "$ocpid" "$sid" "$cwd")
+    # herdr-core knows the status when an opencode plugin reports it (OSC 7501, hc-agent-state.js
+    # on home): working or blocked from there counts. Else plugin file and database decide.
+    case $status in working|blocked) ;; *) status=$(opencode_status "$ocpid" "$sid" "$cwd") ;; esac
     # A shell under opencode while it is idle is a command it left running in the background.
     if [ "$status" = idle ] && ps -o comm= --ppid "$ocpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|watch)$'; then
       ocbg="a background shell"
