@@ -26,7 +26,15 @@
 # again at thaw time, so its prompt runs a wakeup that is due and re-arms one that is not.
 # Oystein's dotfiles wake a space at its wake_at (space-wake --due, every minute); a thaw or kill
 # removes the state file, and with it the wakeup.
-# freeze refuses while an agent in the space is working or blocked.
+# freeze refuses while an agent in the space is working or blocked, and while a job started in
+# the space still runs outside its terminal (`jobs` in plan: a nohup or & job whose shell ended).
+#
+# Kinds in plan: claude, codex, opencode, program (anything else) and shell (an idle shell).
+# opencode (2026-12-10): the session comes from `-s ID` in its arguments, else from the
+# herdr-state plugin's file (~/.local/state/opencode-herdr/<pid>.json), else from opencode's
+# database (the newest session in its folder since it started). Its status (working, blocked,
+# idle) comes from the plugin and the database, since herdr-core reports none for opencode.
+# Resume: `cd <cwd> && opencode [-m MODEL] [--agent A] -s <session>`.
 #
 # The Frozen tab (version 2): after the programs stop, freeze asks this machine's herdr-app
 # window for a new tab in the space that shows helm's "frozen" part, then closes every pane
@@ -48,6 +56,15 @@ RESUME_PY="$HOME/.claude/hooks/claude-persist-resume.py"
 CLAUDE_SESSIONS="$HOME/.claude/sessions"
 PROJECTS="$HOME/.claude/projects"
 BACKUP="$STATE/transcripts"
+# opencode: the herdr-state plugin (oysteinkrog/dotfiles, ~/.config/opencode/plugin/herdr-state.js)
+# writes <pid>.json here with the session that process shows and whether it works. opencode's
+# own database is the fallback for an opencode started before the plugin was installed.
+OC_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/opencode-herdr"
+OC_DB="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
+# Processes a terminal may leave behind that are not work: agents and daemons that start on
+# demand and outlive the shell by design.
+JOBS='{}'
+JOB_IGNORE="${FREEZE_JOB_IGNORE:-ssh-agent gpg-agent scdaemon keyboxd dirmngr dbus-daemon dbus-launch at-spi-bus-launcher at-spi2-registryd sccache}"
 # Typed from a terminal, hc tags a send as a message from that terminal; these are typed by the person.
 unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
 HC=$(command -v hc || echo "$HOME/.local/bin/hc")
@@ -72,9 +89,134 @@ claude_pid() {
   return 1
 }
 
+# The opencode process under a terminal's foreground program, if any.
+opencode_pid() {
+  local p c
+  for p in "$1" $(descendants "$1"); do
+    c=$(cat "/proc/$p/comm" 2>/dev/null)
+    [ "$c" = opencode ] || [ "$c" = opencode.exe ] && { echo "$p"; return 0; }
+  done
+  return 1
+}
+
+# When a process started, in epoch milliseconds (opencode's database counts in milliseconds).
+start_ms() {
+  local t btime hz
+  t=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}') || return 1
+  btime=$(awk '/^btime/{print $2}' /proc/stat); hz=$(getconf CLK_TCK)
+  [ -n "$t" ] && echo $(( (btime * 1000) + (t * 1000 / hz) ))
+}
+
+# A read of opencode's database; empty when it or sqlite3 is missing.
+oc_sql() {
+  [ -f "$OC_DB" ] && command -v sqlite3 >/dev/null || return 0
+  sqlite3 -readonly -cmd ".timeout 2000" "$OC_DB" "$1" 2>/dev/null
+}
+
+# The plugin's file for this opencode process, when it is about this pid.
+oc_plugin() {
+  local f="$OC_STATE/$1.json"
+  [ -f "$f" ] && [ "$(jq -r '.pid // 0' "$f" 2>/dev/null)" = "$1" ] && cat "$f"
+}
+
+# The session an opencode process shows: from its arguments (-s ID), from the plugin, else the
+# newest top-level session in its folder that changed since the process started (or any one
+# there with -c). Prints nothing for an opencode that has no session yet.
+opencode_session() {
+  local pid=$1 cwd=$2 argv=$3 sid="" start q
+  sid=$(jq -r '. as $a | [range(length)] | map(select($a[.] == "-s" or $a[.] == "--session") | $a[. + 1]) + ($a | map(select(startswith("--session=")) | sub("^--session="; ""))) | map(select(. != null)) | .[0] // empty' <<<"$argv")
+  [ -n "$sid" ] && { echo "$sid"; return 0; }
+  sid=$(oc_plugin "$pid" | jq -r '.session // empty')
+  [ -n "$sid" ] && { echo "$sid"; return 0; }
+  q=${cwd//\'/\'\'}
+  start=$(start_ms "$pid") || start=0
+  sid=$(oc_sql "select id from session where directory = '$q' and parent_id is null and time_updated >= $start order by time_updated desc limit 1")
+  if [ -z "$sid" ] && jq -e 'index("-c") or index("--continue")' <<<"$argv" >/dev/null; then
+    sid=$(oc_sql "select id from session where directory = '$q' and parent_id is null order by time_updated desc limit 1")
+  fi
+  echo "$sid"
+}
+
+# working, blocked or idle for one opencode process and its session. The plugin says what
+# opencode itself reports (busy, retry, or waiting for a permission answer). The database says
+# whether the session's last answer is still being written. When both are there, the newer wins:
+# an answer cut off by a crash stays unfinished in the database forever.
+opencode_status() {
+  local pid=$1 sid=$2 pl ps="" pat=0 open="" oat=0
+  pl=$(oc_plugin "$pid")
+  if [ -n "$pl" ]; then
+    ps=$(jq -r 'if (.session // "") == "" or .session == $s then .status else "" end' --arg s "$sid" <<<"$pl")
+    pat=$(jq -r '.at // 0' <<<"$pl")
+  fi
+  if [ -n "$sid" ]; then
+    read -r open oat < <(oc_sql "select case when json_extract(data, '\$.time.completed') is null then 'open' else 'done' end, time_created from message where session_id = '${sid//\'/\'\'}' and json_extract(data, '\$.role') = 'assistant' order by time_created desc limit 1" | tr '|' ' ')
+  fi
+  case $ps in blocked) echo blocked; return ;; busy|retry) echo working; return ;; esac
+  if [ "$open" = open ] && { [ -z "$ps" ] || [ "${oat:-0}" -gt "$pat" ]; }; then echo working; return; fi
+  echo idle
+}
+
+# Processes started from a space's terminals that still run outside the terminal's own process
+# tree: a job sent to the background with nohup or &, whose shell has ended (a training run, a
+# test runner, a server). Freeze and kill would leave them running with nothing to show them.
+# A process belongs to a terminal when it carries the terminal's HC_TERMINAL_ID or its tty
+# session. One pass over /proc. Input lines "<address> <terminal pid or ->"; prints JSON
+# {address: ["comm (pid)", ...]} for the terminals that have such jobs.
+space_jobs() {
+  local py
+  # The script goes in a variable: a heredoc on python3 would take the stdin the input comes on.
+  py=$(cat <<'PY'
+import os, sys, json
+ignore = set(sys.argv[1].split())
+terms = [l.split() for l in sys.stdin.read().splitlines() if len(l.split()) == 2]
+procs, kids = {}, {}
+for d in os.listdir("/proc"):
+    if not d.isdigit():
+        continue
+    try:
+        st = open(f"/proc/{d}/stat").read()
+        rest = st[st.rindex(")") + 2:].split()
+        if rest[0] in ("Z", "X"):
+            continue
+        ppid, sid = int(rest[1]), int(rest[3])
+        comm = open(f"/proc/{d}/comm").read().strip()
+        try:
+            env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
+            tid = next((e[15:].decode() for e in env if e.startswith(b"HC_TERMINAL_ID=")), None)
+        except OSError:
+            tid = None
+    except (OSError, ValueError, IndexError):
+        continue
+    procs[int(d)] = (ppid, sid, tid, comm)
+    kids.setdefault(ppid, []).append(int(d))
+def tree(root):
+    out, todo = set(), [root]
+    while todo:
+        x = todo.pop()
+        if x not in out:
+            out.add(x); todo += kids.get(x, [])
+    return out
+res = {}
+for addr, tp in terms:
+    # A finished terminal ("-") has no tree and no tty session left: only its id matches.
+    if tp.isdigit() and int(tp) in procs:
+        tp = int(tp); mine = tree(tp); tsid = procs[tp][1]
+    else:
+        mine, tsid = set(), None
+    jobs = [f"{c} ({p})" for p, (pp, s, t, c) in sorted(procs.items())
+            if p not in mine and (t == addr or s == tsid) and c not in ignore and p != os.getpid() and p != os.getppid()]
+    if jobs:
+        res[addr] = jobs
+print(json.dumps(res))
+PY
+)
+  python3 -c "$py" "$JOB_IGNORE"
+}
+
 # One terminal (hc get JSON on stdin is not used: pass the address) as a plan entry.
+# JOBS (from space_jobs) adds the terminal's left-behind jobs as `jobs`.
 describe() {
-  local addr=$1 g fgpid tpid fgname kind="program" sid="" resume="" entry="" cpid cwd status app argv
+  local addr=$1 g fgpid tpid fgname kind="program" sid="" resume="" entry="" cpid cwd status app argv ocpid ocbg=""
   local persist=null wake=null tr
   g=$("$HC" get "$addr" --json 2>/dev/null) || return 0
   [ "$(jq -r .state <<<"$g")" = live ] || return 0
@@ -85,13 +227,22 @@ describe() {
   argv=$(jq -c '.foreground.argv // []' <<<"$g")
   # herdr-app starts programs as `fish -ic 'command X; exec fish -i'`: then the foreground is that
   # shell and the program is its child. A shell with no child runs nothing: it stays as it is.
+  # An interactive shell started without -c that sits at its prompt with children: those run in
+  # the background (`cmd &`). They are jobs of the shell, not a program to stop and start again.
+  local bgjobs='[]'
   if [ -n "$fgpid" ] && [ "$fgpid" = "$tpid" ] && [[ "$SHELLS" == *" ${fgname#-} "* ]]; then
-    fgpid=$(pgrep -P "$tpid" | head -1)
-    [ -n "$fgpid" ] && { argv=$(tr '\0' '\n' < "/proc/$fgpid/cmdline" | jq -R . | jq -sc 'map(select(. != ""))'); cwd=$(readlink "/proc/$fgpid/cwd"); }
+    if tr '\0' '\n' < "/proc/$tpid/cmdline" 2>/dev/null | grep -qE '^-[a-z]*c[a-z]*$'; then
+      fgpid=$(pgrep -P "$tpid" | head -1)
+      [ -n "$fgpid" ] && { argv=$(tr '\0' '\n' < "/proc/$fgpid/cmdline" | jq -R . | jq -sc 'map(select(. != ""))'); cwd=$(readlink "/proc/$fgpid/cwd"); }
+    else
+      bgjobs=$(for p in $(pgrep -P "$tpid"); do echo "$(cat "/proc/$p/comm" 2>/dev/null) ($p)"; done | jq -R . | jq -sc 'map(select(. != ""))')
+      fgpid=""
+    fi
   fi
   if [ -z "$fgpid" ]; then
-    jq -cn --argjson g "$g" '{address:$g.address, name:$g.name, kind:"shell", status:($g.status.state // null),
-      tab:($g.labels["herdr.tab"] // null), cwd:($g.cwd // null)}'
+    jq -cn --argjson g "$g" --argjson jobs "$(jq -c --arg a "$addr" --argjson b "$bgjobs" '(.[$a] // []) + $b' <<<"$JOBS")" \
+      '{address:$g.address, name:$g.name, kind:"shell", status:($g.status.state // null),
+      tab:($g.labels["herdr.tab"] // null), cwd:($g.cwd // null), jobs:$jobs}'
     return 0
   fi
   if cpid=$(claude_pid "$fgpid"); then
@@ -123,6 +274,23 @@ describe() {
   elif [ "$app" = codex ] || [ "$(basename "$(jq -r '.[0] // ""' <<<"$argv")")" = codex ]; then
     kind=codex
     resume="cd $(printf %q "$cwd") && codex resume --last"
+  elif ocpid=$(opencode_pid "$fgpid"); then
+    kind=opencode
+    # From the opencode element on: run through an interpreter, the interpreter comes first.
+    argv=$(tr '\0' '\n' < "/proc/$ocpid/cmdline" | jq -R . | jq -sc 'map(select(. != ""))
+      | (map(split("/")[-1] | test("^opencode(\\.exe)?$")) | index(true)) as $i | if $i then .[$i:] else ["opencode"] + .[1:] end')
+    cwd=$(readlink "/proc/$ocpid/cwd")
+    sid=$(opencode_session "$ocpid" "$cwd" "$argv")
+    status=$(opencode_status "$ocpid" "$sid")
+    # A shell under opencode while it is idle is a command it left running in the background.
+    if [ "$status" = idle ] && ps -o comm= --ppid "$ocpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|watch)$'; then
+      ocbg="a background shell"
+    fi
+    # The same program, model and agent, in the same session. The first argument is the program
+    # (a full path or `opencode`); a positional project folder becomes the cd.
+    resume="cd $(printf %q "$cwd") && $(printf %q "$(jq -r '.[0]' <<<"$argv")")"
+    while IFS= read -r a; do resume+=" $(printf %q "$a")"; done < <(jq -r '. as $a | [range(1; length)] | map(select($a[.] == "-m" or $a[.] == "--model" or $a[.] == "--agent") | ($a[.], $a[. + 1])) | .[] // empty' <<<"$argv")
+    [ -n "$sid" ] && resume+=" -s $(printf %q "$sid")"
   fi
   if [ -z "$resume" ]; then
     resume="cd $(printf %q "$cwd") &&"
@@ -130,8 +298,10 @@ describe() {
   fi
   jq -cn --argjson g "$g" --arg kind "$kind" --arg sid "$sid" --arg resume "$resume" --arg cwd "$cwd" \
     --argjson argv "$argv" --arg cpid "${cpid:-}" --arg pid "$fgpid" --argjson persist "$persist" --argjson wake "$wake" \
+    --arg status "$status" --arg bg "$ocbg" --argjson jobs "$(jq -c --arg a "$addr" '.[$a] // []' <<<"$JOBS")" \
     '{address:$g.address, name:$g.name, kind:$kind,
-      status:($g.status.state // null), tab:($g.labels["herdr.tab"] // null), cwd:$cwd, argv:$argv,
+      status:(if $status == "" then null else $status end), tab:($g.labels["herdr.tab"] // null), cwd:$cwd, argv:$argv,
+      jobs:($jobs + (if $bg == "" then [] else [$bg] end)),
       session:(if $sid == "" then null else $sid end), resume:$resume, pid:($pid|tonumber),
       claude_pid:(if $cpid == "" then null else ($cpid|tonumber) end), persist:$persist, wake_at:$wake}'
 }
@@ -286,7 +456,16 @@ plan() {
   local space=$1 addrs a
   mkdir -p "$STATE"
   addrs=$("$HC" ls --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address') || die "hc ls failed"
-  for a in $addrs; do describe "$a"; done | jq -s --arg s "$space" '{space:$s, terminals:.}'
+  # Finished terminals too: a job keeps running after the shell that started it has exited.
+  JOBS=$("$HC" ls --all --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address' | while read -r a; do
+    printf '%s %s\n' "$a" "$("$HC" get "$a" --json 2>/dev/null </dev/null | jq -r 'if .state == "live" then (.pid // "-") else "-" end')"; done | space_jobs 2>/dev/null)
+  [ -n "$JOBS" ] || JOBS='{}'
+  # `jobs` (top level): every left-behind job of the space, with those of finished terminals.
+  for a in $addrs; do describe "$a"; done | jq -s --arg s "$space" --argjson j "$JOBS" '
+    [.[].address] as $live
+    | {space:$s, terminals:.,
+       jobs:([.[] | (.name // .address) as $n | (.jobs // [])[] | "\($n): \(.)"]
+             + [$j | to_entries[] | select(.key as $k | $live | index($k) | not) | .key as $k | .value[] | "\($k) (finished): \(.)"])}'
 }
 
 # The foreground is back to the terminal's own shell, and that shell runs nothing.
@@ -368,6 +547,11 @@ show_shells() {
   return 0
 }
 
+# The jobs a plan shows, as one line ("name: comm (pid), ..."), or nothing.
+jobs_of() {
+  jq -r '(.jobs // []) | join("; ")' <<<"$1"
+}
+
 freeze() {
   local space=$1 name=${2:-} p busy e out=() failed=()
   [ -f "$STATE/$space.json" ] && die "this space is already frozen"
@@ -375,6 +559,9 @@ freeze() {
   busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
+  local jobs
+  jobs=$(jobs_of "$p")
+  [ -z "$jobs" ] || [ "${FREEZE_FORCE:-0}" = 1 ] || die "not frozen: a job started in this space still runs: $jobs (FREEZE_FORCE=1 freezes anyway)"
   local bg=() why who cpid sid
   while IFS=$'\t' read -r who cpid sid; do
     why=$(background_work "$cpid" "$sid"); [ -z "$why" ] || bg+=("$who ($why)")
