@@ -115,3 +115,35 @@ test("a job left running by a finished terminal of the space blocks freeze", asy
   assert.deepEqual(p.jobs, [`t9 (finished): opencode (${job.pid})`]);
   assert.match(run("freeze", "sp1").error, /a job started in this space still runs: t9 \(finished\): opencode/);
 });
+
+test("the plugin's session wins over -s (the person switched sessions), and a bad id is dropped", async () => {
+  const { home, run } = setup({});
+  const oc = fakeOpencode(home, ["-s", "ses_first"]);
+  await new Promise((r) => setTimeout(r, 200));
+  writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", oc.pid) }));
+  const st = join(home, ".local/state/opencode-herdr"); mkdirSync(st, { recursive: true });
+  writeFileSync(join(st, `${oc.pid}.json`), JSON.stringify({ pid: oc.pid, session: "ses_second", status: "busy", cwd: home, at: Date.now() }));
+  let t = run("plan", "sp1").terminals[0];
+  assert.equal(t.session, "ses_second");
+  assert.equal(t.status, "working");
+  writeFileSync(join(st, `${oc.pid}.json`), JSON.stringify({ pid: oc.pid, session: "../../etc/x", status: "idle", cwd: home, at: Date.now() }));
+  t = run("plan", "sp1").terminals[0];
+  assert.equal(t.session, null);
+  assert.doesNotMatch(t.resume, /etc/);
+});
+
+test("no plugin file and no database: status unknown", async () => {
+  const { home, run } = setup({});
+  const oc = fakeOpencode(home, []);
+  await new Promise((r) => setTimeout(r, 200));
+  writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", oc.pid) }));
+  assert.equal(run("plan", "sp1").terminals[0].status, "unknown");
+});
+
+test("--model=X and --agent=X are kept in the resume command", async () => {
+  const { home, run } = setup({});
+  const oc = fakeOpencode(home, ["--model=opencode/big-pickle", "--agent", "plan", "-s", "ses_k"]);
+  await new Promise((r) => setTimeout(r, 200));
+  writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", oc.pid) }));
+  assert.match(run("plan", "sp1").terminals[0].resume, /opencode --model=opencode\/big-pickle --agent plan -s ses_k$/);
+});

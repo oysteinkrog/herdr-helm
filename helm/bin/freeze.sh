@@ -119,31 +119,51 @@ oc_plugin() {
   [ -f "$f" ] && [ "$(jq -r '.pid // 0' "$f" 2>/dev/null)" = "$1" ] && cat "$f"
 }
 
-# The session an opencode process shows: from its arguments (-s ID), from the plugin, else the
-# newest top-level session in its folder that changed since the process started (or any one
-# there with -c). Prints nothing for an opencode that has no session yet.
+# The session an opencode process shows: from the plugin (it follows a switch to another
+# session), else from its arguments (-s ID), else the newest top-level session in its folder
+# that changed since the process started (or any one there with -c). Prints nothing for an
+# opencode that has no session yet, and drops anything that is not a session id.
 opencode_session() {
   local pid=$1 cwd=$2 argv=$3 sid="" start q
-  sid=$(jq -r '. as $a | [range(length)] | map(select($a[.] == "-s" or $a[.] == "--session") | $a[. + 1]) + ($a | map(select(startswith("--session=")) | sub("^--session="; ""))) | map(select(. != null)) | .[0] // empty' <<<"$argv")
-  [ -n "$sid" ] && { echo "$sid"; return 0; }
   sid=$(oc_plugin "$pid" | jq -r '.session // empty')
-  [ -n "$sid" ] && { echo "$sid"; return 0; }
+  [ -n "$sid" ] || sid=$(jq -r '. as $a | [range(length)] | map(select($a[.] == "-s" or $a[.] == "--session") | $a[. + 1]) + ($a | map(select(startswith("--session=")) | sub("^--session="; ""))) | map(select(. != null)) | .[0] // empty' <<<"$argv")
+  if [ -n "$sid" ]; then
+    [[ "$sid" =~ ^ses_[A-Za-z0-9]+$ ]] && echo "$sid"
+    return 0
+  fi
   q=${cwd//\'/\'\'}
   start=$(start_ms "$pid") || start=0
   sid=$(oc_sql "select id from session where directory = '$q' and parent_id is null and time_updated >= $start order by time_updated desc limit 1")
   if [ -z "$sid" ] && jq -e 'index("-c") or index("--continue")' <<<"$argv" >/dev/null; then
     sid=$(oc_sql "select id from session where directory = '$q' and parent_id is null order by time_updated desc limit 1")
   fi
-  echo "$sid"
+  [[ "$sid" =~ ^ses_[A-Za-z0-9]+$ ]] && echo "$sid"
+  return 0
 }
 
-# working, blocked or idle for one opencode process and its session. The plugin says what
-# opencode itself reports (busy, retry, or waiting for a permission answer). The database says
-# whether the session's last answer is still being written. When both are there, the newer wins:
-# an answer cut off by a crash stays unfinished in the database forever.
+# Other opencode processes with the same folder and no plugin file: then the database cannot
+# tell which session belongs to which.
+opencode_twins() {
+  local pid=$1 cwd=$2 p
+  for p in $(pgrep -x opencode; pgrep -x opencode.exe); do
+    [ "$p" != "$pid" ] && [ "$(readlink "/proc/$p/cwd" 2>/dev/null)" = "$cwd" ] && [ ! -f "$OC_STATE/$p.json" ] && return 0
+  done
+  return 1
+}
+
+# working, blocked, idle or unknown for one opencode process and its session. The plugin says
+# what opencode itself reports (busy, retry, or waiting for a permission answer). The database
+# says whether the session's last answer is still being written. When both are there, the newer
+# wins: an answer cut off by a crash stays unfinished in the database forever. unknown: no
+# plugin file and no way to read the database, or another opencode in the same folder without
+# the plugin (the session may be the other one's). session-reaper holds a space on unknown.
 opencode_status() {
-  local pid=$1 sid=$2 pl ps="" pat=0 open="" oat=0
+  local pid=$1 sid=$2 cwd=$3 pl ps="" pat=0 open="" oat=0
   pl=$(oc_plugin "$pid")
+  if [ -z "$pl" ]; then
+    { [ -f "$OC_DB" ] && command -v sqlite3 >/dev/null; } || { echo unknown; return; }
+    opencode_twins "$pid" "$cwd" && { echo unknown; return; }
+  fi
   if [ -n "$pl" ]; then
     ps=$(jq -r 'if (.session // "") == "" or .session == $s then .status else "" end' --arg s "$sid" <<<"$pl")
     pat=$(jq -r '.at // 0' <<<"$pl")
@@ -167,7 +187,8 @@ space_jobs() {
   # The script goes in a variable: a heredoc on python3 would take the stdin the input comes on.
   py=$(cat <<'PY'
 import os, sys, json
-ignore = set(sys.argv[1].split())
+# comm holds at most 15 bytes of a name.
+ignore = {n[:15] for n in sys.argv[1].split()}
 terms = [l.split() for l in sys.stdin.read().splitlines() if len(l.split()) == 2]
 procs, kids = {}, {}
 for d in os.listdir("/proc"):
@@ -180,6 +201,9 @@ for d in os.listdir("/proc"):
             continue
         ppid, sid = int(rest[1]), int(rest[3])
         comm = open(f"/proc/{d}/comm").read().strip()
+        # An ssh ControlMaster names itself "ssh: <path> [mux]": a connection, not work.
+        if comm == "ssh" and b"[mux]" in open(f"/proc/{d}/cmdline", "rb").read():
+            continue
         try:
             env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
             tid = next((e[15:].decode() for e in env if e.startswith(b"HC_TERMINAL_ID=")), None)
@@ -227,15 +251,25 @@ describe() {
   argv=$(jq -c '.foreground.argv // []' <<<"$g")
   # herdr-app starts programs as `fish -ic 'command X; exec fish -i'`: then the foreground is that
   # shell and the program is its child. A shell with no child runs nothing: it stays as it is.
-  # An interactive shell started without -c that sits at its prompt with children: those run in
-  # the background (`cmd &`). They are jobs of the shell, not a program to stop and start again.
-  local bgjobs='[]'
+  # An interactive shell started without -c: its children outside the foreground process group
+  # run in the background (`cmd &`, also next to a program in the foreground). They are jobs of
+  # the terminal, not a program to stop and start again.
+  local bgjobs='[]' interactive=1 fgpg p
+  tr '\0' '\n' < "/proc/$tpid/cmdline" 2>/dev/null | tail -n +2 | grep -qE '^-[a-z]*c[a-z]*$' && interactive=0
+  if [ $interactive = 1 ] && [ -n "$tpid" ] && [ -n "$fgpid" ]; then
+    fgpg=$(ps -o pgid= -p "$fgpid" 2>/dev/null | tr -d ' ')
+    [ "$fgpid" = "$tpid" ] && fgpg=$(ps -o pgid= -p "$tpid" 2>/dev/null | tr -d ' ')
+    bgjobs=$(for p in $(pgrep -P "$tpid"); do
+      [ "$p" = "$fgpid" ] && continue
+      [ "$(ps -o pgid= -p "$p" 2>/dev/null | tr -d ' ')" = "$fgpg" ] && [ "$fgpid" != "$tpid" ] && continue
+      echo "$(cat "/proc/$p/comm" 2>/dev/null) ($p)"
+    done | jq -R . | jq -sc 'map(select(. != ""))')
+  fi
   if [ -n "$fgpid" ] && [ "$fgpid" = "$tpid" ] && [[ "$SHELLS" == *" ${fgname#-} "* ]]; then
-    if tr '\0' '\n' < "/proc/$tpid/cmdline" 2>/dev/null | grep -qE '^-[a-z]*c[a-z]*$'; then
+    if [ $interactive = 0 ]; then
       fgpid=$(pgrep -P "$tpid" | head -1)
       [ -n "$fgpid" ] && { argv=$(tr '\0' '\n' < "/proc/$fgpid/cmdline" | jq -R . | jq -sc 'map(select(. != ""))'); cwd=$(readlink "/proc/$fgpid/cwd"); }
     else
-      bgjobs=$(for p in $(pgrep -P "$tpid"); do echo "$(cat "/proc/$p/comm" 2>/dev/null) ($p)"; done | jq -R . | jq -sc 'map(select(. != ""))')
       fgpid=""
     fi
   fi
@@ -281,7 +315,7 @@ describe() {
       | (map(split("/")[-1] | test("^opencode(\\.exe)?$")) | index(true)) as $i | if $i then .[$i:] else ["opencode"] + .[1:] end')
     cwd=$(readlink "/proc/$ocpid/cwd")
     sid=$(opencode_session "$ocpid" "$cwd" "$argv")
-    status=$(opencode_status "$ocpid" "$sid")
+    status=$(opencode_status "$ocpid" "$sid" "$cwd")
     # A shell under opencode while it is idle is a command it left running in the background.
     if [ "$status" = idle ] && ps -o comm= --ppid "$ocpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|watch)$'; then
       ocbg="a background shell"
@@ -289,7 +323,9 @@ describe() {
     # The same program, model and agent, in the same session. The first argument is the program
     # (a full path or `opencode`); a positional project folder becomes the cd.
     resume="cd $(printf %q "$cwd") && $(printf %q "$(jq -r '.[0]' <<<"$argv")")"
-    while IFS= read -r a; do resume+=" $(printf %q "$a")"; done < <(jq -r '. as $a | [range(1; length)] | map(select($a[.] == "-m" or $a[.] == "--model" or $a[.] == "--agent") | ($a[.], $a[. + 1])) | .[] // empty' <<<"$argv")
+    while IFS= read -r a; do resume+=" $(printf %q "$a")"; done < <(jq -r '. as $a | [range(1; length)]
+      | map(if ($a[.] == "-m" or $a[.] == "--model" or $a[.] == "--agent") and $a[. + 1] != null then [$a[.], $a[. + 1]]
+            elif ($a[.] | test("^--(model|agent)=")) then [$a[.]] else empty end) | flatten | .[]' <<<"$argv")
     [ -n "$sid" ] && resume+=" -s $(printf %q "$sid")"
   fi
   if [ -z "$resume" ]; then
@@ -298,7 +334,7 @@ describe() {
   fi
   jq -cn --argjson g "$g" --arg kind "$kind" --arg sid "$sid" --arg resume "$resume" --arg cwd "$cwd" \
     --argjson argv "$argv" --arg cpid "${cpid:-}" --arg pid "$fgpid" --argjson persist "$persist" --argjson wake "$wake" \
-    --arg status "$status" --arg bg "$ocbg" --argjson jobs "$(jq -c --arg a "$addr" '.[$a] // []' <<<"$JOBS")" \
+    --arg status "$status" --arg bg "$ocbg" --argjson jobs "$(jq -c --arg a "$addr" --argjson b "$bgjobs" '(.[$a] // []) + $b' <<<"$JOBS")" \
     '{address:$g.address, name:$g.name, kind:$kind,
       status:(if $status == "" then null else $status end), tab:($g.labels["herdr.tab"] // null), cwd:$cwd, argv:$argv,
       jobs:($jobs + (if $bg == "" then [] else [$bg] end)),
@@ -457,9 +493,11 @@ plan() {
   mkdir -p "$STATE"
   addrs=$("$HC" ls --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address') || die "hc ls failed"
   # Finished terminals too: a job keeps running after the shell that started it has exited.
-  JOBS=$("$HC" ls --all --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address' | while read -r a; do
-    printf '%s %s\n' "$a" "$("$HC" get "$a" --json 2>/dev/null </dev/null | jq -r 'if .state == "live" then (.pid // "-") else "-" end')"; done | space_jobs 2>/dev/null)
-  [ -n "$JOBS" ] || JOBS='{}'
+  local all
+  all=$("$HC" ls --all --json --label "herdr.space=$space" 2>/dev/null | jq -r '.terminals[].address') || die "hc ls --all failed"
+  JOBS=$(for a in $all; do
+    printf '%s %s\n' "$a" "$("$HC" get "$a" --json 2>/dev/null </dev/null | jq -r 'if .state == "live" then (.pid // "-") else "-" end')"; done | space_jobs) \
+    && jq -e 'type == "object"' <<<"$JOBS" >/dev/null || die "the scan for jobs left running failed"
   # `jobs` (top level): every left-behind job of the space, with those of finished terminals.
   for a in $addrs; do describe "$a"; done | jq -s --arg s "$space" --argjson j "$JOBS" '
     [.[].address] as $live
@@ -555,7 +593,7 @@ jobs_of() {
 freeze() {
   local space=$1 name=${2:-} p busy e out=() failed=()
   [ -f "$STATE/$space.json" ] && die "this space is already frozen"
-  p=$(plan "$space") || exit 1
+  p=$(plan "$space") || { echo "$p"; exit 1; }
   busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
@@ -577,9 +615,11 @@ freeze() {
   done < <(jq -c '.terminals[]' <<<"$p")
   # Again after a compaction: the plan is read fresh, and someone may have started a turn meanwhile.
   if [ ${#compacted[@]} -gt 0 ] || [ ${#nocompact[@]} -gt 0 ]; then
-    p=$(plan "$space") || exit 1
+    p=$(plan "$space") || { echo "$p"; exit 1; }
     busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
     [ -z "$busy" ] || die "not frozen: still busy after compacting: $busy"
+    jobs=$(jobs_of "$p")
+    [ -z "$jobs" ] || [ "${FREEZE_FORCE:-0}" = 1 ] || die "not frozen: a job started in this space still runs: $jobs"
   fi
   while IFS= read -r e; do
     if stop_one "$e"; then
@@ -653,7 +693,9 @@ thaw_one() {
   # The pane's shell may be fish, and a resume command is bash syntax (claude-persist quotes a
   # /goal as $'...', which fish rejects). So the command goes in a bash script, and the shell
   # only gets "bash <path>", which reads the same in every shell.
-  local run="$STATE/run/$(jq -r '.session // .address' <<<"$e").sh"
+  # Named after the session (or terminal), with only safe characters: never a path from the id.
+  local rn; rn=$(jq -r '.session // .address' <<<"$e"); rn=${rn//[^A-Za-z0-9_-]/_}
+  local run="$STATE/run/$rn.sh"
   mkdir -p "$STATE/run" && printf '#!/bin/bash\n%s\n' "$resume" > "$run" || { THAW_ERR="cannot write $run"; return 1; }
   local sent=0
   "$HC" send "$target" "bash $(printf %q "$run")" >/dev/null 2>&1 && sent=1
