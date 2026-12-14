@@ -8,6 +8,7 @@
 #   freeze.sh thaw SPACE           start them again (in new terminals when their shells were closed),
 #                                  close the Frozen tab, then drop the saved state
 #   freeze.sh list                 JSON: the frozen spaces on this machine
+#   freeze.sh background SPACE     JSON: the background work that would block a freeze (dry run)
 #   freeze.sh backup SPACE         copy the Claude transcripts of a frozen space that has no copy yet
 #   freeze.sh version              the version of these commands and their output (a number)
 #
@@ -27,7 +28,10 @@
 # Oystein's dotfiles wake a space at its wake_at (space-wake --due, every minute); a thaw or kill
 # removes the state file, and with it the wakeup.
 # freeze refuses while an agent in the space is working or blocked, and while a job started in
-# the space still runs outside its terminal (`jobs` in plan: a nohup or & job whose shell ended).
+# the space still runs outside its terminal (`jobs` in plan: a nohup or & job whose shell ended),
+# and while a Claude has background work that is real work (claude-bg, dotfiles bin/). Waiters
+# (wait loops, `job wait`, tail -f, read-only searches, finished subagents) do not block; they end
+# with their Claude, and freeze stops any that outlive it.
 #
 # Kinds in plan: claude, codex, opencode, program (anything else) and shell (an idle shell).
 # opencode (2026-12-10): the session comes from `-s ID` in its arguments, else from the
@@ -358,14 +362,29 @@ transcript_of() {
   return 1
 }
 
-# Work a Claude runs in the background that a freeze would lose: a background shell or Monitor
-# (a shell child of the Claude process; MCP servers are not shells), a background subagent that
-# has not finished, or a workflow that has not ended. Prints why, or nothing. A subagent or
-# workflow counts only while its files changed in the last 10 minutes (older ones were cut off by
-# an earlier restart). FREEZE_FORCE=1 freezes anyway.
+# Work a Claude runs in the background that a freeze would lose. With claude-bg on PATH (dotfiles
+# bin/, Oystein 2026-12-14) each background shell, Monitor, subagent and workflow is sorted into a
+# waiter or real work. A waiter (a wait loop on a jobd job, `job wait`, tail -f, a read-only
+# search, a finished subagent) ends with its Claude and loses nothing, so it does not block a
+# freeze; "CLAUDE_PID PID:START" goes to the file in $3, so the freeze can stop one that outlives
+# its Claude.
+# Real work blocks: one line per item, "real KIND PID: COMMAND (why)". Without claude-bg the old
+# rule holds: a shell child of the Claude process (MCP servers are not shells), a subagent that
+# has not finished, or a workflow that has not ended, each counted only while its files changed in
+# the last 10 minutes (older ones were cut off by an earlier restart). Prints why, or nothing.
+# FREEZE_FORCE=1 freezes anyway.
+# claude-bg: CLAUDE_BG (tests), else the one on PATH, else ~/bin's (helm's exec may lack ~/bin).
+CLAUDE_BG=${CLAUDE_BG:-$(command -v claude-bg 2>/dev/null || { [ -x "$HOME/bin/claude-bg" ] && echo "$HOME/bin/claude-bg"; } || true)}
 background_work() {
-  local cpid=$1 sid=$2 tr dir f n=0
+  local cpid=$1 sid=$2 waitfile=${3:-} tr dir f n=0 j
   [ "${FREEZE_FORCE:-0}" = 1 ] && return 0
+  if [ -n "$cpid$sid" ] && [ -n "$CLAUDE_BG" ] \
+    && j=$("$CLAUDE_BG" ${cpid:+--pid "$cpid"} ${sid:+--session "$sid"} --json 2>/dev/null) \
+    && jq -e '(.real | type == "array") and (.waiters | type == "array")' <<<"$j" >/dev/null 2>&1; then
+    [ -z "$waitfile" ] || jq -r '.claude_pid as $c | .waiters[] | select($c != null and .pid != null and .start != null) | "\($c) \(.pid):\(.start)"' <<<"$j" >>"$waitfile"
+    jq -r '.real[] | "real \(.kind)\(if .pid then " " + (.pid | tostring) else "" end): \((.cmd // "")[0:160] | gsub("\\s+"; " ")) (\(.why // "real work"))"' <<<"$j"
+    return 0
+  fi
   if [ -n "$cpid" ] && ps -o comm= --ppid "$cpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|inotifywait|watch)$'; then
     echo "a background shell or Monitor"; return 0
   fi
@@ -610,10 +629,17 @@ freeze() {
   jobs=$(jobs_of "$p")
   [ -z "$jobs" ] || [ "${FREEZE_FORCE:-0}" = 1 ] || die "not frozen: a job started in this space still runs: $jobs (FREEZE_FORCE=1 freezes anyway)"
   local bg=() why who cpid sid
+  # Waiters of the Claudes (PID:START), stopped after the freeze if they outlive their Claude.
+  WAITERS=$(mktemp "${TMPDIR:-/var/tmp}/freeze-waiters.XXXXXX")
+  trap 'rm -f "$WAITERS"' EXIT
   while IFS=$'\t' read -r who cpid sid; do
-    why=$(background_work "$cpid" "$sid"); [ -z "$why" ] || bg+=("$who ($why)")
+    why=$(background_work "$cpid" "$sid" "$WAITERS"); [ -z "$why" ] || bg+=("$who: ${why//$'\n'/; $who: }")
   done < <(jq -r '.terminals[] | select(.kind == "claude") | [(.name // .address), (.claude_pid // ""), (.session // "")] | @tsv' <<<"$p")
-  [ ${#bg[@]} -eq 0 ] || die "not frozen: a freeze would lose background work: ${bg[*]} (FREEZE_FORCE=1 freezes anyway)"
+  if [ ${#bg[@]} -gt 0 ]; then
+    local list=${bg[0]} i
+    for i in "${bg[@]:1}"; do list+="; $i"; done
+    die "not frozen: a freeze would lose background work: $list (FREEZE_FORCE=1 freezes anyway)"
+  fi
   local why who compacted=() nocompact=()
   COMPACT_DEADLINE=$(( $(date +%s) + COMPACT_WAIT ))
   while IFS= read -r e; do
@@ -638,6 +664,14 @@ freeze() {
       failed+=("$(jq -r '.name // .address' <<<"$e")")
     fi
   done < <(jq -c '.terminals[] | select(.kind != "shell")' <<<"$p")
+  # A waiter that outlived its Claude (a shell Claude did not take down with it) would wait on
+  # with nobody to read it: stop it, only while its start time still matches (claude-bg stop).
+  # Only the waiters of a Claude that has ended: a Claude that failed to stop keeps its own.
+  if [ -s "$WAITERS" ]; then
+    local stopped wcp wspec wl=()
+    while read -r wcp wspec; do [ -d "/proc/$wcp" ] || wl+=("$wspec"); done < <(sort -u "$WAITERS")
+    [ ${#wl[@]} -eq 0 ] || { stopped=$("$CLAUDE_BG" stop "${wl[@]}" 2>&1) && echo "freeze.sh: waiters stopped: $stopped" >&2; }
+  fi
   if [ ${#out[@]} -gt 0 ]; then
     printf '%s\n' "${out[@]}" | jq -s --arg s "$space" --arg n "$name" --arg at "$(date -Is)" \
       '{space:$s, name:$n, frozen_at:$at, wake_at:([.[].wake_at // empty] | min),
@@ -762,6 +796,20 @@ list() {
   done | jq -s .
 }
 
+# What background work would block a freeze of SPACE, without freezing (a dry run of that check).
+background() {
+  local p who cpid sid why items=()
+  p=$(plan "$1") || { echo "$p"; exit 1; }
+  WAITERS=$(mktemp "${TMPDIR:-/var/tmp}/freeze-waiters.XXXXXX"); trap 'rm -f "$WAITERS"' EXIT
+  while IFS=$'\t' read -r who cpid sid; do
+    why=$(background_work "$cpid" "$sid" "$WAITERS")
+    [ -z "$why" ] || items+=("$(jq -cR --arg t "$who" '{terminal:$t, why:.}' <<<"$why")")
+  done < <(jq -r '.terminals[] | select(.kind == "claude") | [(.name // .address), (.claude_pid // ""), (.session // "")] | @tsv' <<<"$p")
+  printf '%s\n' "${items[@]}" | jq -sc --arg s "$1" --argjson w "$(wc -l <"$WAITERS")" \
+    --argjson bg "$([ -n "$CLAUDE_BG" ] && [ -x "$CLAUDE_BG" ] && echo true || echo false)" \
+    '{space:$s, blocking:map(select(. != null)), waiters:$w, claude_bg:$bg}'
+}
+
 # One freeze or thaw of a space at a time (helm, space-wake and a person may all try at once).
 lock() {
   mkdir -p "$STATE"; exec 9>"$STATE/.lock-$1"
@@ -770,6 +818,7 @@ lock() {
 
 case "${1:-}" in
   plan) plan "${2:?space id}" ;;
+  background) background "${2:?space id}" ;;
   freeze) lock "${2:?space id}"; freeze "$2" "${3:-}" ;;
   thaw) lock "${2:?space id}"; thaw "$2" ;;
   backup) backup_space "${2:?space id}" ;;
