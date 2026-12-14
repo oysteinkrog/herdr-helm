@@ -2,7 +2,10 @@
 //
 // Kill asks once, then runs space-kill on the space's machine, which closes the space; the
 // engine there refuses what must not be killed (a protected space, a busy agent, a /loop or
-// /goal, a jobd job) and its error is shown here. The Killed list shows every machine's killed
+// /goal, a jobd job) and its error is shown here. When background work holds the kill (a Claude's
+// background shells, Monitors or subagents, sorted by claude-bg into waiters and real work), the
+// dialog lists each item and offers "Stop all and kill", which runs space-kill with
+// --stop-background: it stops all of them and kills. The Killed list shows every machine's killed
 // spaces, newest first, each with Revive and Forget (off the list, not revived): space-revive makes a new space with the same name in the
 // same folder and resumes its Claude sessions. Every step finishes before the overlay closes.
 import { div } from "gpui-kit";
@@ -10,7 +13,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { theme, spaces, closeOverlay, notify, shared } from "herdr";
 import { button, dialog } from "../lib/ui.js";
 import { KEYS, read } from "../lib/store.js";
-import { kill, revive, forgetRecord, refreshKilled, loadKilled, dropKilled, when } from "../engines/kill.js";
+import { kill, backgroundOf, revive, forgetRecord, refreshKilled, loadKilled, dropKilled, when } from "../engines/kill.js";
 import { refresh as refreshFrozen, mark } from "../engines/freeze.js";
 import { folders, key } from "../engines/spaces/folders.js";
 import { localId } from "../lib/names.js";
@@ -49,18 +52,21 @@ export class Kill {
     this.space = spaces().find((s) => s.id === p.space) ?? null;
     this.overlay = p.overlay ?? null;
     this.error = null;
+    this.background = null;
     this.working = false;
     this.handle = cx?.focus_handle?.() ?? null;
     this.handle?.focus();
   }
 
-  async go(cx) {
+  // stopBackground: the "Stop all and kill" button, after a kill was refused for background work.
+  async go(cx, stopBackground = false) {
     this.working = true;
     this.error = null;
+    if (!stopBackground) this.background = null;
     cx.notify();
     const s = this.space, m = machineOf(s);
     try {
-      const r = await kill(m, localId(s));
+      const r = await kill(m, localId(s), { stopBackground });
       mark(s.id, null);
       await refreshKilled(m).catch(() => null);
       await refreshFrozen(m).catch(() => null);
@@ -68,25 +74,49 @@ export class Kill {
       closeOverlay(this.overlay);
       return;
     } catch (e) {
-      this.error = String(e.message ?? e);
+      this.background = stopBackground ? null : backgroundOf(e);
+      this.error = this.background ? null : String(e.message ?? e);
       this.working = false;
     }
     cx.notify();
   }
 
+  // One row per background item: its class (waiter or real work) and command line.
+  backgroundList(t) {
+    const items = this.background ?? [];
+    const real = items.filter((b) => b.class === "real").length;
+    const head = real
+      ? `Background work still runs (${real} real, ${items.length - real} waiting). Stop all and kill stops every item below.`
+      : "Background work still runs. Stop all and kill stops every item below.";
+    const row = (b, n) => h_flex().id(`kill-bg-${n}`).gap(8).items_start().min_w(0).py(3)
+      .child(div().w(52).flex_none().text_size(11.5).font_medium().text_color(b.class === "real" ? t.ansi1 : t.dim)
+        .child(b.class === "real" ? "real" : b.class === "waiter" ? "waiting" : b.kind || "work"))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_size(11.5).text_color(t.foreground).child(b.cmd || "(no command line)"))
+        .when(Boolean(b.why || b.kind), (el) => el.child(div().truncate().text_size(11).text_color(t.dim)
+          .child([b.kind, b.why].filter(Boolean).join(" · ")))));
+    return v_flex().gap(6)
+      .child(div().text_color(t.ansi1).child(head))
+      .child(v_flex().id("kill-bg-list").max_h(220).overflow_y_scrollbar().px(10).py(6).rounded(8).bg(t.background).children(items.map(row)));
+  }
+
   render() {
     const t = theme();
     if (!this.space) return gone(t);
+    const held = Boolean(this.background);
     const body = v_flex().gap(8)
       .child(div().text_color(t.muted).child(`Kill ${this.space.name}? The space closes with its shells; the Claude session and branch stay, the worktree is removed tonight.`))
       .child(div().text_color(t.dim).child("Uncommitted changes are saved first. Revive it later from the Killed list in the sidebar."))
+      .when(held, (el) => el.child(this.backgroundList(t)))
       .when(Boolean(this.error), (el) => el.child(div().text_color(t.ansi1).child(this.error)));
     return dialog(t, "kill", {
       title: `Kill ${this.space.name}`, iconName: "power", handle: this.handle, body,
       onEscape: () => closeOverlay(this.overlay),
       buttons: [
-        button(t, "kill-cancel", this.error ? "Close" : "Cancel", () => closeOverlay(this.overlay)),
-        button(t, "kill-go", this.working ? "Killing…" : "Kill", (_e, cx) => this.go(cx), { primary: true, enabled: !this.working }),
+        button(t, "kill-cancel", this.error || held ? "Close" : "Cancel", () => closeOverlay(this.overlay)),
+        held
+          ? button(t, "kill-stop-go", this.working ? "Stopping…" : "Stop all and kill", (_e, cx) => this.go(cx, true), { primary: true, enabled: !this.working })
+          : button(t, "kill-go", this.working ? "Killing…" : "Kill", (_e, cx) => this.go(cx), { primary: true, enabled: !this.working }),
       ],
     });
   }

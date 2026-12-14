@@ -10,12 +10,13 @@ import { KEYS, read, write } from "../lib/store.js";
 const tool = (name) => `"$HOME/bin/${name}"`;
 
 // One of the space-kill commands on a machine; resolves with its JSON output or throws with its
-// error text ({error} on stdout, else stderr).
+// error text ({error} on stdout, else stderr). The thrown error keeps the whole JSON answer as
+// `detail` (space-kill adds `background` and `stop_background` when background work holds a kill).
 export async function killSh(machine, name, ...args) {
   const r = await exec("bash", ["-c", `${tool(name)} "$@"`, name, ...args], { on: machine, timeout: 300000 });
   let out = null;
   try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
-  if (out?.error) throw new Error(out.error);
+  if (out?.error) throw Object.assign(new Error(out.error), { detail: out });
   if (r.code !== 0 || out === null) {
     if (r.code === 127) throw new Error(`${name} is not installed on ${machine ?? "this computer"}`);
     throw new Error(r.stderr.trim().split("\n").at(-1) || `${name} failed`);
@@ -23,7 +24,21 @@ export async function killSh(machine, name, ...args) {
   return out;
 }
 
-export const kill = (machine, space) => killSh(machine, "space-kill", "kill", space);
+// stopBackground: stop the Claudes' background shells, Monitors and subagents (waiters and real
+// work) and kill anyway, for Oystein's "Stop all and kill".
+export const kill = (machine, space, { stopBackground = false } = {}) =>
+  killSh(machine, "space-kill", "kill", space, ...(stopBackground ? ["--stop-background"] : []));
+
+// The background work a refused kill names, as [{class, kind, cmd, terminal, why}], or null when
+// background work did not cause the refusal. A space-kill without the JSON list (older dotfiles)
+// still says --stop-background in its text; then the whole text is the one item.
+export function backgroundOf(err) {
+  const d = err?.detail;
+  if (Array.isArray(d?.background) && d.background.length) return d.background;
+  const msg = String(err?.message ?? "");
+  if (/--stop-background/.test(msg)) return [{ class: "", kind: "", cmd: msg.replace(/\. To stop .*$/, ""), why: "" }];
+  return null;
+}
 export const revive = (machine, space) => killSh(machine, "space-revive", space);
 // Takes a record off the killed list without reviving it (the engine keeps it under revived/).
 export const forgetRecord = (machine, space) => killSh(machine, "space-kill", "forget", space);

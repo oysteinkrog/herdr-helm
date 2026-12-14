@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resetHerdr } from "./herdr-stub.mjs";
 import { Kill, Killed, killToast, killedLine } from "../helm/parts/kill.js";
-import { mergeKilled, loadKilled, when } from "../helm/engines/kill.js";
+import { mergeKilled, loadKilled, when, backgroundOf } from "../helm/engines/kill.js";
 import { KEYS } from "../helm/lib/store.js";
 
 const H = globalThis.__herdr;
@@ -82,4 +82,48 @@ test("forget runs space-kill forget and drops the entry without a revive", async
   assert.deepEqual(calls[0], { name: "space-kill", args: ["forget", "sp9"], on: null });
   assert.deepEqual(H.store.get(KEYS.killed), []);
   assert.equal(l.error, null);
+});
+
+test("a kill held by background work lists each item; Stop all and kill reruns with --stop-background", async () => {
+  const calls = [];
+  const bg = [
+    { class: "real", kind: "shell", pid: 41, terminal: "web", cmd: "cargo build --release", why: "runs cargo" },
+    { class: "waiter", kind: "shell", pid: 42, terminal: "web", cmd: "until [ -f x.exit ]; do sleep 5; done", why: "only waits or reads" },
+  ];
+  let n = 0;
+  const exec = async (_cmd, args, opts) => {
+    calls.push({ name: args[2], args: args.slice(3), on: opts.on ?? null });
+    if (args[2] === "space-kill" && args[3] === "kill" && n++ === 0) {
+      return { code: 1, stdout: JSON.stringify({ error: "background work still runs: ...", background: bg, stop_background: "space-kill kill sp1 --stop-background" }), stderr: "" };
+    }
+    if (args[2] === "space-kill" && args[3] === "kill") return { code: 0, stdout: JSON.stringify({ killed: "sp1", name: "web", worktrees_queued: 0, kept: [] }), stderr: "" };
+    return { code: 0, stdout: "[]", stderr: "" };
+  };
+  resetHerdr({ spaces: [space], exec });
+  const k = new Kill();
+  k.init({ space: "sp1" }, null);
+  await k.go({ notify() {} });
+  assert.deepEqual(k.background, bg);
+  assert.equal(k.error, null);
+  assert.equal(H.notices.length, 0);
+  k.render();
+  await k.go({ notify() {} }, true);
+  assert.deepEqual(calls.filter((c) => c.name === "space-kill").map((c) => c.args), [["kill", "sp1"], ["kill", "sp1", "--stop-background"]]);
+  assert.equal(H.notices.at(-1).title, "Killed web");
+});
+
+test("a refused Stop all and kill shows the error instead of the list", async () => {
+  resetHerdr({ spaces: [space], exec: fake({ kill: { code: 1, out: { error: "session abc has an open /goal" } } }) });
+  const k = new Kill();
+  k.init({ space: "sp1" }, null);
+  k.background = [{ class: "real", kind: "shell", cmd: "make" }];
+  await k.go({ notify() {} }, true);
+  assert.equal(k.background, null);
+  assert.equal(k.error, "session abc has an open /goal");
+});
+
+test("an older space-kill without the JSON list still gets the button from its text", () => {
+  const e = new Error("background work still runs: real shell 41 in web: make (runs make). To stop all of it and kill the space, run: space-kill kill sp1 --stop-background");
+  assert.deepEqual(backgroundOf(e), [{ class: "", kind: "", cmd: "background work still runs: real shell 41 in web: make (runs make)", why: "" }]);
+  assert.equal(backgroundOf(new Error("protected space")), null);
 });
