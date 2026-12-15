@@ -68,7 +68,7 @@ OC_DB="${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db"
 # Processes a terminal may leave behind that are not work: agents and daemons that start on
 # demand and outlive the shell by design.
 JOBS='{}'
-JOB_IGNORE="${FREEZE_JOB_IGNORE:-ssh-agent gpg-agent scdaemon keyboxd dirmngr dbus-daemon dbus-launch at-spi-bus-launcher at-spi2-registryd sccache}"
+JOB_IGNORE="${FREEZE_JOB_IGNORE:-ssh-agent gpg-agent scdaemon keyboxd dirmngr dbus-daemon dbus-launch at-spi-bus-launcher at-spi2-registryd sccache wl-copy wl-paste xclip xsel}"
 # Typed from a terminal, hc tags a send as a message from that terminal; these are typed by the person.
 unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
 HC=$(command -v hc || echo "$HOME/.local/bin/hc")
