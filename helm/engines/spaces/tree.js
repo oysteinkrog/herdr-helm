@@ -36,7 +36,7 @@ export async function readFile(machine) {
 export function save(machine, parent) {
   const next = { parent, at: Date.now() };
   write(KEYS.tree, { ...all(), [key(machine)]: next });
-  exec("sh", ["-c", `mkdir -p ~/.config && printf '%s\\n' "$1" > ${FILE}.tmp && mv ${FILE}.tmp ${FILE}`, "sh", JSON.stringify(next)], { on: machine })
+  exec("sh", ["-c", `mkdir -p ~/.config && printf '%s\\n' "$1" > ${FILE}.$$ && mv ${FILE}.$$ ${FILE}`, "sh", JSON.stringify(next)], { on: machine })
     .catch(() => null);
 }
 
@@ -52,11 +52,12 @@ export function parents(rows, linksOf) {
     const pid = p ? byLocal.get(`${r.w.machine ?? ""}\u0000${p}`) : null;
     if (pid && pid !== r.w.id) up.set(r.w.id, pid);
   }
-  // Break loops: walk up from each space; a space met twice drops its link.
+  // Break loops: walk up from each space; where the walk comes back to a space it has met, the
+  // link that closes the loop goes, so links into the loop from outside stay.
   for (const id of [...up.keys()]) {
     const seen = new Set([id]);
-    for (let at = up.get(id); at; at = up.get(at)) {
-      if (seen.has(at)) { up.delete(id); break; }
+    for (let prev = id, at = up.get(id); at; prev = at, at = up.get(at)) {
+      if (seen.has(at)) { up.delete(prev); break; }
       seen.add(at);
     }
   }
@@ -98,8 +99,8 @@ export function under(id, anc, up) {
 }
 
 // Links to store from the terminals' labels: for each machine, every space that carries
-// herdr.space-after and has no link yet (not even ""). Only machines whose file has been read
-// (`loaded`), so a save never writes over links not read yet. Returns { machineKey: parent }
+// herdr.space-after and has no link yet (not even ""). Only machines whose file was just read
+// (`loaded`, the caller passes only those), so a save never writes over links not read yet. Returns { machineKey: parent }
 // for the machines that changed.
 export function seed(terms, loaded) {
   const out = {};

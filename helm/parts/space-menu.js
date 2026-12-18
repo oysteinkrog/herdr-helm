@@ -9,7 +9,7 @@ import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { theme, spaces, panes, run, exec, openOverlay, closeOverlay } from "herdr";
 import { menuKey, menuRows, keyFor } from "../lib/ui.js";
-import { place } from "../engines/spaces/folders.js";
+import { place, drop } from "../engines/spaces/folders.js";
 import { refresh } from "../engines/freeze.js";
 import { liveList } from "../engines/spaces/live.js";
 import { setParent } from "../engines/spaces/tree.js";
@@ -25,9 +25,9 @@ export function treeMoves(seen, id) {
     const e = seen[i];
     if (e.machine !== me.machine) break;
     if (e.id === me.parent) break;
-    if (e.parent === me.parent && e.folder === me.folder) { above = e.id; break; }
+    if (e.shown !== false && e.parent === me.parent && e.folder === me.folder) { above = e.id; break; }
   }
-  return { under: above, out: me.parent ?? null, grand: me.parent ? seen.find((e) => e.id === me.parent)?.parent ?? null : null };
+  return { under: above, out: me.parent ?? null, grand: me.parent ? seen.find((e) => e.id === me.parent)?.parent ?? null : null, folder: me.folder ?? null };
 }
 
 // "main" for a repo's own checkout, "linked" for a worktree, null outside git.
@@ -87,6 +87,8 @@ export class SpaceMenu {
     if (moves.under) out.push({ label: `Put under ${name(moves.under)}`, act: () => setParent(s, moves.under) });
     if (moves.out) out.push({ label: `Move out of ${name(moves.out)}`, act: () => {
       setParent(s, moves.grand);
+      // At the top it keeps the folder it is shown in, not the one its own rules would pick.
+      if (!moves.grand) drop(s, moves.folder, panes());
       const sp = spaces(), i = sp.findIndex((w) => w.id === moves.out);
       if (i >= 0) run("space.move", { id: s.id, index: i + 1 });
     } });

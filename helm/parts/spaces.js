@@ -67,6 +67,7 @@ export class Spaces {
   }
 
   resetDrag() {
+    this.arrowDown = null;
     this.pressed = null; this.over = null; this.overFolder = null; this.moving = null; this.overMove = null;
     this.edge = 0; this.autoAt = null;
   }
@@ -168,13 +169,14 @@ export class Spaces {
     setPref("spacesFolded", [...folded]);
   }
 
-  // A space dropped on space `target`: it becomes the target's sibling (same parent), unless the
-  // target sits under it, which would make a loop.
+  // A space dropped on space `target`: it becomes the target's sibling (same parent). Returns
+  // false, and changes nothing, when the target sits under it (a loop) or on another machine.
   nestBeside(dragged, target) {
-    if (!dragged || !target || (dragged.machine ?? null) !== (target.machine ?? null)) return;
+    if (!dragged || !target || (dragged.machine ?? null) !== (target.machine ?? null)) return false;
     const all = spaces(), up = parents(all.map((w) => ({ w })), links);
-    if (under(target.id, dragged.id, up)) return;
+    if (under(target.id, dragged.id, up)) return false;
     setParent(dragged, up.get(target.id) ?? null);
+    return true;
   }
 
   // A space dropped in a folder or out of every folder leaves its parent: a child always sits in
@@ -195,8 +197,12 @@ export class Spaces {
     // Parents get an arrow at the right end of the row; it folds the spaces under them.
     const arrow = kids > 0 ? div().id(`${it.key}-fold`).size(14).flex_none().flex().items_center().justify_center()
       .rounded(3).text_color(t.dim).hover((s) => s.bg(hoverBg(t, "chrome")).text_color(t.foreground))
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_mouse_up("left", (_e, cx) => { cx.stop_propagation(); this.resetDrag(); this.foldKids(w.id); cx.notify(); })
+      .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.arrowDown = w.id; })
+      // Only a press that began on this arrow folds; a drag released here drops on the row.
+      .on_mouse_up("left", (_e, cx) => {
+        if (this.arrowDown !== w.id) return;
+        cx.stop_propagation(); this.arrowDown = null; this.resetDrag(); this.foldKids(w.id); cx.notify();
+      })
       .child(svg(icon(folded ? "chevron-right" : "chevron-down")).size(10)) : null;
     return v_flex().relative().id(it.key).pl(left).pr(8).h(22).flex_none().justify_center().rounded(6)
       .when(w.active, (el) => el.bg(t.selected))
@@ -217,9 +223,10 @@ export class Spaces {
         // Dropped on a space: it moves after it, into its folder and beside it in the tree.
         if (from !== null && over === i && from !== i) {
           const dragged = spaces()[from];
-          this.nestBeside(dragged, w);
-          drop(dragged, folder, panes());
-          run("space.move", { id: dragged.id, index: i + 1 });
+          if (this.nestBeside(dragged, w)) {
+            drop(dragged, folder, panes());
+            run("space.move", { id: dragged.id, index: i + 1 });
+          }
         }
         else if (from === i) { this.clicked = w.id; run("space.select", { id: w.id }); }
         cx.notify();

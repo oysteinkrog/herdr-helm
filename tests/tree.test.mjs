@@ -103,9 +103,25 @@ test("menu tree moves: under the sibling above, out to the grandparent", () => {
     { id: "a2x", machine: null, folder: null, parent: "a2" },
     { id: "b", machine: null, folder: null, parent: null },
   ];
-  assert.deepEqual(treeMoves(seen, "b"), { under: "a", out: null, grand: null });
-  assert.deepEqual(treeMoves(seen, "a2"), { under: "a1", out: "a", grand: null });
-  assert.deepEqual(treeMoves(seen, "a1"), { under: null, out: "a", grand: null });
-  assert.deepEqual(treeMoves(seen, "a2x"), { under: null, out: "a2", grand: "a" });
-  assert.deepEqual(treeMoves(seen, "a"), { under: null, out: null, grand: null });
+  const f = { folder: null };
+  assert.deepEqual(treeMoves(seen, "b"), { under: "a", out: null, grand: null, ...f });
+  assert.deepEqual(treeMoves(seen, "a2"), { under: "a1", out: "a", grand: null, ...f });
+  assert.deepEqual(treeMoves(seen, "a1"), { under: null, out: "a", grand: null, ...f });
+  assert.deepEqual(treeMoves(seen, "a2x"), { under: null, out: "a2", grand: "a", ...f });
+  assert.deepEqual(treeMoves(seen, "a"), { under: null, out: null, grand: null, ...f });
+  const hidden = seen.map((e) => (e.id === "a" ? { ...e, shown: false } : e));
+  assert.equal(treeMoves(hidden, "b").under, null);
+});
+
+test("a loop drops only the link that closes it", () => {
+  const sp = ["c", "a", "b"].map((id) => ({ w: S(id, "/tmp") }));
+  const up = parents(sp, () => ({ c: "a", a: "b", b: "a" }));
+  assert.equal(up.get("c"), "a");
+  assert.equal(up.has("a") && up.has("b"), false);
+});
+
+test("a fold on a hidden frozen parent does not hide its children", () => {
+  const sp = [S("p", "/tmp"), S("c", "/tmp")];
+  const r = build(base({ spaces: sp, linksOf: () => ({ c: "p" }), hideFrozen: true, frozen: new Set(["p"]), spacesFolded: new Set(["p"]) }));
+  assert.deepEqual(rows(r), ["c"]);
 });

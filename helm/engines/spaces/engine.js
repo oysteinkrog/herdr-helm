@@ -60,7 +60,8 @@ export class SpacesEngine {
       const trees = {};
       for (const m of names) trees[key(m)] = await tree.readFile(m).catch(() => null);
       write(KEYS.tree, merge(read(KEYS.tree, {}), trees));
-      const loaded = tree.all();
+      const merged = tree.all();
+      const loaded = Object.fromEntries(Object.keys(trees).filter((k) => trees[k] && merged[k]).map((k) => [k, merged[k]]));
       for (const [k, parent] of Object.entries(tree.seed(terminals(), loaded))) tree.save(k || null, parent);
     });
   }

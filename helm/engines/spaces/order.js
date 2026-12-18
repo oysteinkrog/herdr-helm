@@ -47,7 +47,8 @@ export function build(input) {
       for (const e of list) {
         const p = e.parent && at.get(e.parent);
         depthOf.set(e.r.w.id, p ? depthOf.get(e.parent) + (away(p.r.w) ? 0 : 1) : 0);
-        foldedAway.set(e.r.w.id, Boolean(p) && (spacesFolded.has(e.parent) || foldedAway.get(e.parent)));
+        // A fold on a hidden frozen parent does not count: its arrow is not on screen.
+        foldedAway.set(e.r.w.id, Boolean(p) && ((spacesFolded.has(e.parent) && !away(p.r.w)) || foldedAway.get(e.parent)));
       }
       const below = (i) => {
         const d = list[i].depth, out = [];
