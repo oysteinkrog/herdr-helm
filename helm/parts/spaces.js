@@ -18,6 +18,8 @@ import { FOREIGN, KEYS, read, prefs, setPref } from "../lib/store.js";
 import { liveList } from "../engines/spaces/live.js";
 import { folders, folderOf, newSpaceIn, drop, reorder, toggle } from "../engines/spaces/folders.js";
 import { GitTracker, where, tail } from "../engines/spaces/git.js";
+import { links, parents, setParent, under } from "../engines/spaces/tree.js";
+import { localId } from "../lib/names.js";
 
 // One strong colour per stored colour name, the same on every avatar, light or dark.
 export const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
@@ -26,6 +28,9 @@ const URGENT = ["blocked", "done", "working"];
 // its header at 26 and what is under it a step further.
 const STEP = 18;
 const indent = (folder, nested) => 8 + (nested ? 2 * STEP : 0) + (folder ? STEP : 0);
+// A space under another space: one more step per level, up to four levels deep.
+const TREE = 14;
+const treeIndent = (depth) => Math.min(depth ?? 0, 4) * TREE;
 // A space speaks up only when something in it needs you.
 const glyph = (status) => (status === "blocked" || status === "done" ? "●" : "·");
 const tone = (t, status) => t[status] ?? t.unknown;
@@ -90,7 +95,7 @@ export class Spaces {
   }
 
   menu(w, frozen) {
-    openOverlay({ mod: "helm", kind: "popup", width: 260, height: 320, props: { part: "space-menu", space: w.id, frozen } });
+    openOverlay({ mod: "helm", kind: "popup", width: 260, height: 360, props: { part: "space-menu", space: w.id, frozen } });
   }
 
   newFolder(machine) {
@@ -116,7 +121,7 @@ export class Spaces {
         if (this.moving && this.overMove !== over) { this.overMove = over; cx.notify(); }
       })
       .on_mouse_up("left", (_e, cx) => {
-        if (this.pressed !== null) drop(spaces()[this.pressed], f.id, panes());
+        if (this.pressed !== null) { this.unnest(spaces()[this.pressed]); drop(spaces()[this.pressed], f.id, panes()); }
         else if (this.moving && this.moving.id !== f.id && this.overMove === f.id) reorder(machine, this.moving.id, f.id);
         this.resetDrag();
         cx.notify();
@@ -156,15 +161,44 @@ export class Spaces {
         .child(svg(icon(it.folded ? "chevron-right" : "chevron-down")).size(11).flex_none()));
   }
 
+  // Fold or unfold the spaces under a space.
+  foldKids(id) {
+    const folded = new Set(prefs().spacesFolded ?? []);
+    if (folded.has(id)) folded.delete(id); else folded.add(id);
+    setPref("spacesFolded", [...folded]);
+  }
+
+  // A space dropped on space `target`: it becomes the target's sibling (same parent), unless the
+  // target sits under it, which would make a loop.
+  nestBeside(dragged, target) {
+    if (!dragged || !target || (dragged.machine ?? null) !== (target.machine ?? null)) return;
+    const all = spaces(), up = parents(all.map((w) => ({ w })), links);
+    if (under(target.id, dragged.id, up)) return;
+    setParent(dragged, up.get(target.id) ?? null);
+  }
+
+  // A space dropped in a folder or out of every folder leaves its parent: a child always sits in
+  // its parent's folder, so a drop that names a folder means it should stand on its own.
+  unnest(space) {
+    if (space && links(space.machine ?? null)[localId(space)]) setParent(space, null);
+  }
+
   spaceRow(it, t, colors) {
-    const { space: w, index: i, folder, nested, frozen } = it;
+    const { space: w, index: i, folder, nested, frozen, depth = 0, kids = 0, folded = false, kidStatus = null } = it;
+    const left = indent(folder, nested) + treeIndent(depth);
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
     const g = this.git.git[where(w, this.ps)] ?? null;
     const tl = g ? tail(g, w.name) : null;
     // A scheduled agent's space: a clock and its state or next run (engines/schedule.js).
     const sched = (this.scheduled ?? scheduledSpaces(terminals(), read(FOREIGN.schedule, {}))).get(w.id);
-    return v_flex().relative().id(it.key).pl(indent(folder, nested)).pr(8).h(22).flex_none().justify_center().rounded(6)
+    // Parents get an arrow at the right end of the row; it folds the spaces under them.
+    const arrow = kids > 0 ? div().id(`${it.key}-fold`).size(14).flex_none().flex().items_center().justify_center()
+      .rounded(3).text_color(t.dim).hover((s) => s.bg(hoverBg(t, "chrome")).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_mouse_up("left", (_e, cx) => { cx.stop_propagation(); this.resetDrag(); this.foldKids(w.id); cx.notify(); })
+      .child(svg(icon(folded ? "chevron-right" : "chevron-down")).size(10)) : null;
+    return v_flex().relative().id(it.key).pl(left).pr(8).h(22).flex_none().justify_center().rounded(6)
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(hoverBg(t, "chrome"))))
       .when(this.pressed === i && this.over !== i, (el) => el.opacity(0.5))
@@ -180,7 +214,13 @@ export class Spaces {
         const from = this.pressed, over = this.over;
         this.pressed = null; this.over = null;
         // Dropped on a space: it moves there, and into that space's folder.
-        if (from !== null && over === i && from !== i) { drop(spaces()[from], folder, panes()); run("space.move", { id: spaces()[from].id, index: i + 1 }); }
+        // Dropped on a space: it moves after it, into its folder and beside it in the tree.
+        if (from !== null && over === i && from !== i) {
+          const dragged = spaces()[from];
+          this.nestBeside(dragged, w);
+          drop(dragged, folder, panes());
+          run("space.move", { id: dragged.id, index: i + 1 });
+        }
         else if (from === i) { this.clicked = w.id; run("space.select", { id: w.id }); }
         cx.notify();
       })
@@ -189,6 +229,11 @@ export class Spaces {
         .child(h_flex().size(14).flex_none().rounded(4).bg(fill).items_center().justify_center().text_size(9).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?"))
         .child(div().flex_shrink(0).max_w(150).truncate().text_color(frozen ? t.dim : t.foreground).child(w.name))
         .when(frozen, (el) => el.child(svg(icon("snowflake")).size(12).flex_none().text_color(t.ansi4 ?? t.dim)))
+        // Folded: how many spaces are under it, and whether one of them needs you.
+        .when(folded, (el) => el.child(h_flex().flex_none().gap(3).items_center().text_size(10.5).text_color(t.dim)
+          .child(`+${kids}`)
+          .when(kidStatus === "working", (el) => el.child(spinner(t, 10)))
+          .when(Boolean(kidStatus) && kidStatus !== "working", (el) => el.child(div().text_color(tone(t, kidStatus)).child(glyph(kidStatus))))))
         .when(Boolean(sched) && !frozen, (el) => el.child(h_flex().flex_none().gap(3).items_center().text_size(10.5)
           .text_color(sched.state === "running" ? (t.ansi2 ?? t.accent) : sched.state === "open" ? (t.ansi3 ?? t.foreground) : t.dim)
           .child(svg(icon("clock")).size(11).flex_none().text_color(t.dim))
@@ -196,7 +241,8 @@ export class Spaces {
         .child(tl ? h_flex().flex_1().min_w(0).gap(5).justify_end().items_center().text_size(11.5).text_color(t.dim)
           .when(Boolean(tl.where), (el) => el.child(div().min_w(0).truncate().child(tl.where)))
           .when(tl.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`↑${tl.ahead}`)))
-          .when(tl.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`↓${tl.behind}`))) : div().flex_1()));
+          .when(tl.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`↓${tl.behind}`))) : div().flex_1())
+        .when(Boolean(arrow), (el) => el.child(arrow)));
   }
 
   compactRow(it, t) {
@@ -261,7 +307,7 @@ export class Spaces {
       .child(v_flex().relative().flex_1().min_h(0).child(v_flex().id("spaces-list").size_full().min_h(0).px(6).pb(6).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // Released anywhere but on a space or a folder: out of its folder.
         .on_mouse_up("left", (_e, cx) => {
-          if (this.pressed !== null) drop(spaces()[this.pressed], null, this.ps);
+          if (this.pressed !== null) { this.unnest(spaces()[this.pressed]); drop(spaces()[this.pressed], null, this.ps); }
           this.resetDrag();
           cx.notify();
         })
@@ -285,7 +331,7 @@ export class Spaces {
           .rounded(8).border_1().border_dashed().border_color(this.overFolder === "out" ? t.accent : t.border).bg(t.chrome)
           .text_size(12).text_color(this.overFolder === "out" ? t.foreground : t.dim)
           .on_mouse_move((_e, cx) => { if (this.overFolder !== "out") { this.overFolder = "out"; this.over = null; cx.notify(); } })
-          .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null) drop(spaces()[this.pressed], null, this.ps); this.resetDrag(); cx.notify(); })
+          .on_mouse_up("left", (_e, cx) => { if (this.pressed !== null) { this.unnest(spaces()[this.pressed]); drop(spaces()[this.pressed], null, this.ps); } this.resetDrag(); cx.notify(); })
           .child("Drop here to take it out of its folder"))));
   }
 }

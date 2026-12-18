@@ -8,6 +8,7 @@ export const KEYS = {
   asks: "helm.asks",
   folders: "helm.folders",
   foldersNew: "helm.folders.new",
+  tree: "helm.tree",
   freeze: "helm.freeze",
   freezeRev: "helm.freeze.rev",
   killed: "helm.killed",

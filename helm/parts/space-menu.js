@@ -1,5 +1,6 @@
-// A space's right-click menu (popup, 260 x 320, each row with its key): Freeze space… or Thaw space, Kill space…, Rename, the
-// worktree items when the space is in a git repo, and Close. Up and down move the selection,
+// A space's right-click menu (popup, 260 x 360, each row with its key): Freeze space… or Thaw space, Kill space…, Rename,
+// Put under (the space above) and Move out of (its parent) for the space tree, the worktree
+// items when the space is in a git repo, and Close. Up and down move the selection,
 // Enter picks, Escape closes; the selection follows the pointer.
 //
 // From the space-freeze mod (ours; see NOTICE for the Herdr parts it was built on). Changed for
@@ -10,6 +11,24 @@ import { theme, spaces, panes, run, exec, openOverlay, closeOverlay } from "herd
 import { menuKey, menuRows, keyFor } from "../lib/ui.js";
 import { place } from "../engines/spaces/folders.js";
 import { refresh } from "../engines/freeze.js";
+import { liveList } from "../engines/spaces/live.js";
+import { setParent } from "../engines/spaces/tree.js";
+
+// The tree moves for space `id`, from the list as shown (`seen`): "under" is the space above it
+// at the same level, which it can go under; "out" is its parent, which it can leave.
+export function treeMoves(seen, id) {
+  const at = seen.findIndex((e) => e.id === id);
+  if (at < 0) return { under: null, out: null };
+  const me = seen[at];
+  let above = null;
+  for (let i = at - 1; i >= 0; i--) {
+    const e = seen[i];
+    if (e.machine !== me.machine) break;
+    if (e.id === me.parent) break;
+    if (e.parent === me.parent && e.folder === me.folder) { above = e.id; break; }
+  }
+  return { under: above, out: me.parent ?? null, grand: me.parent ? seen.find((e) => e.id === me.parent)?.parent ?? null : null };
+}
 
 // "main" for a repo's own checkout, "linked" for a worktree, null outside git.
 export async function checkout(folder, on) {
@@ -53,10 +72,25 @@ export class SpaceMenu {
         : { label: "Freeze space…", icon: "snowflake", key: keyFor("helm.freeze-or-thaw-space"), act: () => openOverlay({ mod: "helm", kind: "dialog", width: 480, props: { part: "freeze", space: s.id } }) },
       { label: "Kill space…", icon: "power", key: keyFor("helm.kill-space"), act: () => openOverlay({ mod: "helm", kind: "dialog", width: 460, props: { part: "kill", space: s.id } }) },
       { label: "Rename", sep: true, key: keyFor("space.rename"), act: () => run("space.rename", { id: s.id }) },
+      ...this.treeItems(s),
       ...(this.git ? [{ label: "New worktree", act: worktree("new") }, { label: "Open worktree", act: worktree("open") }] : []),
       ...(this.git === "linked" ? [{ label: "Remove worktree", act: worktree("remove") }] : []),
       { label: "Close", sep: true, key: keyFor("space.close"), act: () => run("space.close", { id: s.id }) },
     ];
+  }
+
+  // Nest under the space above, or move out one level, as in an outline.
+  treeItems(s) {
+    const moves = treeMoves(liveList().seen, s.id);
+    const name = (id) => spaces().find((w) => w.id === id)?.name ?? "it";
+    const out = [];
+    if (moves.under) out.push({ label: `Put under ${name(moves.under)}`, act: () => setParent(s, moves.under) });
+    if (moves.out) out.push({ label: `Move out of ${name(moves.out)}`, act: () => {
+      setParent(s, moves.grand);
+      const sp = spaces(), i = sp.findIndex((w) => w.id === moves.out);
+      if (i >= 0) run("space.move", { id: s.id, index: i + 1 });
+    } });
+    return out;
   }
 
   pick(i) {

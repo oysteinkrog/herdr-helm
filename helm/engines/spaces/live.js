@@ -4,6 +4,7 @@
 import { spaces, panes, machines, terminals } from "herdr";
 import { build } from "./order.js";
 import { folders } from "./folders.js";
+import { links } from "./tree.js";
 import { frozenSpaces } from "../freeze.js";
 import { KEYS, read, prefs } from "../../lib/store.js";
 
@@ -18,6 +19,8 @@ export function liveList() {
     foldersOf: folders,
     machinesFolded: new Set(p.machinesFolded ?? []),
     hideFrozen: Boolean(p.hideFrozen),
+    linksOf: links,
+    spacesFolded: new Set(p.spacesFolded ?? []),
     frozen,
   });
   return { ...list, frozen };

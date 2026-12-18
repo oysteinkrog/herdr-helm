@@ -8,6 +8,9 @@
 // plain data by pure functions (the old mod built it while drawing), and worktree nesting is
 // dropped (PLAN.md 9).
 import { folderOf, machineFolder } from "./folders.js";
+import { parents, arrange, rootOf } from "./tree.js";
+
+const URGENT = ["blocked", "done", "working"];
 
 // A machine's spaces are still coming in.
 export function machineLoading(m, known, layouts) {
@@ -16,27 +19,61 @@ export function machineLoading(m, known, layouts) {
 }
 
 // in: { spaces, panes, known (hc machine ls, no temporary ones), layouts (machines()),
-//       foldersOf(machine), machinesFolded (Set), hideFrozen, frozen (Set of space ids) }
+//       foldersOf(machine), machinesFolded (Set), hideFrozen, frozen (Set of space ids),
+//       linksOf(machine) (tree.js links, optional), spacesFolded (Set of space ids, optional) }
 // out: { items, seen, hiddenFrozen }
-//   items: { type: "machine" | "folder" | "space" | "loading" | "empty", ... } in drawing order
-//   seen:  every space in list order: { id, machine, shown, folder }
+//   items: { type: "machine" | "folder" | "space" | "loading" | "empty", ... } in drawing order;
+//          a space item also has depth (levels under its parent spaces), kids (spaces under it),
+//          folded (its children are folded away) and kidStatus (the most urgent status under it)
+//   seen:  every space in list order: { id, machine, shown, folder, parent }
+// A space with a parent (tree.js) sits under it, in the parent's folder, whatever its own folder.
 export function build(input) {
   const { spaces: sp, panes: ps, known, layouts, foldersOf, machinesFolded, hideFrozen, frozen } = input;
+  const linksOf = input.linksOf ?? (() => ({}));
+  const spacesFolded = input.spacesFolded ?? new Set();
   const seen = [];
   let hiddenFrozen = 0;
   // A frozen space the list leaves out now: hiding is on and it is not the one in front.
   const away = (w) => hideFrozen && !w.active && frozen.has(w.id);
+  const up = parents(sp.map((w) => ({ w })), linksOf);
 
   const foldered = (rows, machine, { guests = [], nested = false, hidden = false } = {}) => {
-    const draw = (r, gone) => {
-      const frozenAway = away(r.w);
-      if (frozenAway && !hidden) hiddenFrozen++;
-      const out = gone || frozenAway;
-      seen.push({ id: r.w.id, machine: r.w.machine ?? null, shown: !out, folder: r.folder });
-      return out ? [] : [{ type: "space", key: `space-${r.w.id}`, space: r.w, index: r.i, folder: r.folder, nested, frozen: frozen.has(r.w.id) }];
+    // One folder's spaces (or the ones in none) as a tree: a child of a folded parent is not
+    // shown; a hidden frozen parent takes no indent, so its children move up a level.
+    const drawTree = (inside, gone) => {
+      const list = arrange(inside, up);
+      const at = new Map(list.map((e) => [e.r.w.id, e]));
+      const depthOf = new Map(), foldedAway = new Map();
+      for (const e of list) {
+        const p = e.parent && at.get(e.parent);
+        depthOf.set(e.r.w.id, p ? depthOf.get(e.parent) + (away(p.r.w) ? 0 : 1) : 0);
+        foldedAway.set(e.r.w.id, Boolean(p) && (spacesFolded.has(e.parent) || foldedAway.get(e.parent)));
+      }
+      const below = (i) => {
+        const d = list[i].depth, out = [];
+        for (let j = i + 1; j < list.length && list[j].depth > d; j++) out.push(list[j].r.w);
+        return out;
+      };
+      return list.flatMap((e, i) => {
+        const r = e.r, frozenAway = away(r.w);
+        if (frozenAway && !hidden) hiddenFrozen++;
+        const out = gone || frozenAway || foldedAway.get(r.w.id);
+        seen.push({ id: r.w.id, machine: r.w.machine ?? null, shown: !out, folder: r.folder, parent: e.parent });
+        if (out) return [];
+        const kids = below(i);
+        const kidStatus = URGENT.find((st) => kids.some((w) => w.status === st)) ?? null;
+        return [{ type: "space", key: `space-${r.w.id}`, space: r.w, index: r.i, folder: r.folder, nested, frozen: frozen.has(r.w.id),
+          depth: depthOf.get(r.w.id), kids: kids.length, folded: kids.length > 0 && spacesFolded.has(r.w.id), kidStatus }];
+      });
     };
     const f = foldersOf(machine);
-    const placed = rows.map((r) => ({ ...r, folder: folderOf(r.w, f, ps), nested }));
+    const own = rows.map((r) => ({ ...r, folder: folderOf(r.w, f, ps), nested }));
+    // A child goes where the top of its tree goes.
+    const folderById = new Map(own.map((r) => [r.w.id, r.folder]));
+    const placed = own.map((r) => {
+      const root = rootOf(r.w.id, up);
+      return root !== r.w.id && folderById.has(root) ? { ...r, folder: folderById.get(root) } : r;
+    });
     return [
       ...f.list.flatMap((folder, n) => {
         const inside = placed.filter((r) => r.folder === folder.id);
@@ -47,11 +84,11 @@ export function build(input) {
         const allAway = counted.length > 0 && counted.every((r) => away(r.w));
         return [
           ...(hidden || allAway ? [] : [{ type: "folder", key: `folder-${key(machine)}-${folder.id}`, folder, machine, n, nested, spaces: counted.map((r) => r.w) }]),
-          ...inside.flatMap((r) => draw(r, gone)),
+          ...drawTree(inside, gone),
           ...visitors.flatMap((g) => machineSection(g.m, g.rows, { nested: true, hidden: gone })),
         ];
       }),
-      ...placed.filter((r) => !r.folder).flatMap((r) => draw(r, hidden)),
+      ...drawTree(placed.filter((r) => !r.folder), hidden),
     ];
   };
 

@@ -8,6 +8,7 @@ import { hc, spaces, panes, terminals, run, watchFolder, home, shared } from "he
 import { KEYS, FOREIGN, read, write } from "../../lib/store.js";
 import { folders, readFile, merge, save, folderOf, key } from "./folders.js";
 import { NewSpaces, spaceLabels } from "./order.js";
+import * as tree from "./tree.js";
 import { liveList, assignColors } from "./live.js";
 import { loadAll } from "../freeze.js";
 import { loadKilled } from "../kill.js";
@@ -55,6 +56,12 @@ export class SpacesEngine {
       const reads = {};
       for (const m of names) reads[key(m)] = await readFile(m).catch(() => null);
       write(KEYS.folders, merge(read(KEYS.folders, {}), reads));
+      // The space tree files, the same way, then links from new terminals' labels (tree.js).
+      const trees = {};
+      for (const m of names) trees[key(m)] = await tree.readFile(m).catch(() => null);
+      write(KEYS.tree, merge(read(KEYS.tree, {}), trees));
+      const loaded = tree.all();
+      for (const [k, parent] of Object.entries(tree.seed(terminals(), loaded))) tree.save(k || null, parent);
     });
   }
 

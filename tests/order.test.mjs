@@ -20,7 +20,7 @@ test("a folded folder hides its spaces but keeps them in seen", () => {
   const fl = { list: [{ id: "w", match: "~/work", folded: true }], of: {} };
   const r = build(base({ spaces: [S("a", "/home/u/work/x"), S("b", "/tmp")], foldersOf: () => fl }));
   assert.deepEqual(types(r), ["folder:w", "b"]);
-  assert.deepEqual(r.seen, [{ id: "a", machine: null, shown: false, folder: "w" }, { id: "b", machine: null, shown: true, folder: null }]);
+  assert.deepEqual(r.seen, [{ id: "a", machine: null, shown: false, folder: "w", parent: null }, { id: "b", machine: null, shown: true, folder: null, parent: null }]);
 });
 
 test("hidden frozen spaces leave the list, the front one stays, an all-frozen folder goes", () => {
