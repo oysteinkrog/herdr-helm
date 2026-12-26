@@ -63,3 +63,22 @@ test("the tab bar counts waiting asks here and elsewhere, and restores a space's
   assert.equal(wantedPanel({ s1: "changes" }, "s1", ["files", "asks"]), null);
   assert.equal(wantedPanel({}, "s2", ["files"]), null);
 });
+
+test("Asks and Artifacts stay open across spaces; Files and Changes stay per space", async () => {
+  const { wantedPanel, recordPanel } = await import("../helm/parts/tabbar.js");
+  const enabled = ["files", "changes", "asks", "claude-artifacts"];
+  // A global panel wins over the space's own choice, and over no choice.
+  assert.equal(wantedPanel({ s1: "files" }, "s1", enabled, "asks"), "asks");
+  assert.equal(wantedPanel({}, "s2", enabled, "claude-artifacts"), "claude-artifacts");
+  // Opening Asks sets it global and leaves the per-space choices alone.
+  const panels = { s1: "files" };
+  const a = recordPanel(panels, null, "s1", "asks");
+  assert.equal(a.global, "asks");
+  assert.equal(a.panels, panels);
+  // Closing it, or switching to Files, ends the global panel and records this space.
+  assert.deepEqual(recordPanel(panels, "asks", "s1", null), { panels: { s1: null }, global: null });
+  const f = recordPanel(panels, "asks", "s1", "files");
+  assert.equal(f.global, null);
+  assert.equal(f.panels, panels);
+  assert.deepEqual(recordPanel(panels, null, "s2", "changes").panels, { s1: "files", s2: "changes" });
+});

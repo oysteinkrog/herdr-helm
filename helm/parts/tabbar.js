@@ -23,7 +23,19 @@ export function askCounts(asks, spaceId) {
 
 // What the panel should show when space `id` comes to the front: its stored choice if that
 // panel is enabled, else nothing (closed).
-export const wantedPanel = (panels, id, enabled) => (enabled.includes(panels[id]) ? panels[id] : null);
+// Asks and Artifacts are about all spaces, so they stay open across a space switch (pref
+// panelGlobal). Files and Changes show one space's folder, so they are remembered per space.
+export const GLOBAL_PANELS = ["asks", "claude-artifacts"];
+export const wantedPanel = (panels, id, enabled, global = null) =>
+  global && enabled.includes(global) ? global : enabled.includes(panels[id]) ? panels[id] : null;
+
+// What to store after the person opens, closes or switches the panel: a global panel goes in
+// `global` and leaves the per-space choices alone; anything else ends the global panel and is
+// stored for this space.
+export function recordPanel(panels, global, id, now) {
+  if (GLOBAL_PANELS.includes(now)) return { panels, global: now };
+  return { panels: panels[id] === now ? panels : { ...panels, [id]: now }, global: null };
+}
 
 export class Tabbar {
   init(_p, cx) {
@@ -38,18 +50,20 @@ export class Tabbar {
 
   close() { this.scroll.release(); }
 
-  // The side panel is remembered per space: switching shows that space's choice (closed if it
-  // never had one), and opening or closing it records it. While a switch is on its way the
-  // layout still shows the old panel for a moment, so that is not recorded as a choice.
+  // Files and Changes are remembered per space: switching shows that space's choice (closed if
+  // it never had one). Asks and Artifacts stay open on every space until closed. Opening or
+  // closing the panel records it. While a switch is on its way the layout still shows the old
+  // panel for a moment, so that is not recorded as a choice.
   syncPanel(space, panel, body, enabled) {
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
-    const panels = prefs().panels ?? {};
+    const p = prefs();
+    const panels = p.panels ?? {}, global = GLOBAL_PANELS.includes(p.panelGlobal) ? p.panelGlobal : null;
     if (space.id !== this.space) {
       const first = this.space === undefined;
       this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in panels))) {
-        const want = wantedPanel(panels, space.id, enabled);
+      if (!(first && !global && !(space.id in panels))) {
+        const want = wantedPanel(panels, space.id, enabled, global);
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
           if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
@@ -62,8 +76,9 @@ export class Tabbar {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
     }
-    if (panels[space.id] === now) return;
-    setPref("panels", { ...panels, [space.id]: now });
+    const next = recordPanel(panels, global, space.id, now);
+    if (next.global !== global) setPref("panelGlobal", next.global);
+    if (next.panels !== panels) setPref("panels", next.panels);
   }
 
   render() {
