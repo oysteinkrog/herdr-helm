@@ -8,7 +8,7 @@ import { Delivery } from "./asks/deliver.js";
 import { readState, loadConfig } from "./asks/state.js";
 import { prefs } from "../lib/store.js";
 import { loadScope } from "./scope.js";
-import { personalAway } from "./spaces/live.js";
+import { outOfSight } from "./spaces/live.js";
 
 // The agent that has waited longest, then the next one each time from there, then round again:
 // one per agent, in any space on any machine. null when nobody waits.
@@ -40,7 +40,7 @@ export function startEngines(cx, commands) {
 
   if (commands) Object.assign(commands.extra, {
     "next-waiting": () => {
-      const away = personalAway();
+      const away = outOfSight();
       const to = nextWaiting(readState().asks.filter((a) => !away.has(a.space)), focused()?.terminal ?? focused()?.address ?? null);
       if (to) run("agent.focus", { terminal: to });
       else notify({ title: "Nobody is waiting", timeout: 2500 });
@@ -48,7 +48,7 @@ export function startEngines(cx, commands) {
     "asks-recheck": () => asks.recheck(),
     "asks-accept": (cx) => {
       const spaceId = prefs().asksScope === "all" ? null : spaces().find((s) => s.active)?.id ?? focused()?.space ?? null;
-      delivery.accept(spaceId, cx, personalAway());
+      delivery.accept(spaceId, cx, outOfSight());
     },
   });
   return { spaces: spacesEngine, asks, delivery };

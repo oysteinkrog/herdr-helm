@@ -21,7 +21,8 @@ export function machineLoading(m, known, layouts) {
 // in: { spaces, panes, known (hc machine ls, no temporary ones), layouts (machines()),
 //       foldersOf(machine), machinesFolded (Set), hideFrozen, frozen (Set of space ids),
 //       linksOf(machine) (tree.js links, optional), spacesFolded (Set of space ids, optional) }
-//       hidePersonal (leave out the spaces of folders marked personal, optional)
+//       hidePersonal (leave out the spaces of folders marked personal, optional),
+//       asking (Set of space ids with an open question, optional)
 // out: { items, seen, hiddenFrozen, hiddenPersonal (Set of space ids), personalWaiting (how many
 //        of those wait for an answer), hasPersonal (there is a personal folder, also an empty one) }
 //   items: { type: "machine" | "folder" | "space" | "loading" | "empty", ... } in drawing order;
@@ -47,10 +48,11 @@ export function build(input) {
     // shown; a hidden frozen parent takes no indent, so its children move up a level.
     const drawTree = (all, gone, personal) => {
       // Personal spaces go before the tree is drawn, all but the one in front.
-      const kept = personal && hidePersonal ? all.filter((r) => r.w.active) : all;
-      for (const r of all) if (!kept.includes(r)) {
+      const hide = personal && hidePersonal;
+      const kept = hide ? all.filter((r) => r.w.active) : all;
+      if (hide) for (const r of all) if (!r.w.active) {
         hiddenPersonal.add(r.w.id);
-        if (r.w.status === "blocked") personalWaiting++;
+        if (r.w.status === "blocked" || input.asking?.has(r.w.id)) personalWaiting++;
         seen.push({ id: r.w.id, machine: r.w.machine ?? null, shown: false, folder: r.folder, parent: up.get(r.w.id) ?? null });
       }
       const list = arrange(kept, up);
@@ -101,7 +103,7 @@ export function build(input) {
         return [
           ...(hidden || allAway || noHead ? [] : [{ type: "folder", key: `folder-${key(machine)}-${folder.id}`, folder, machine, n, nested, spaces: counted.map((r) => r.w) }]),
           ...drawTree(inside, gone, own),
-          ...visitors.flatMap((g) => machineSection(g.m, g.rows, { nested: true, hidden: gone || noHead, personal: own })),
+          ...visitors.flatMap((g) => machineSection(g.m, g.rows, { nested: true, hidden: gone || (own && hidePersonal && !g.rows.some((r) => r.w.active)), personal: own })),
         ];
       }),
       ...drawTree(placed.filter((r) => !r.folder), hidden, personal),

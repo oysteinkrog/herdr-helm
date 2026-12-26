@@ -9,14 +9,19 @@ export const word = (text) => (String(text ?? "").trim() === "all" ? "all" : "wo
 export const hidesPersonal = () => read(KEYS.scope, "work") !== "all";
 
 // The host reads the file again every second, so a change made elsewhere shows at once.
+// A read that began before a click, or while the click is being saved, is dropped.
+let clicks = 0, saving = 0;
 export async function loadScope() {
+  const at = clicks;
   const text = await readTextFile(`${home()}/.config/view-scope`).catch(() => "");
-  write(KEYS.scope, word(text));
+  if (at === clicks && !saving) write(KEYS.scope, word(text));
 }
 
 export async function setScope(to) {
+  clicks++; saving++;
   write(KEYS.scope, word(to));
   const r = await exec("sh", ["-c", '"$HOME/bin/view-scope" "$1"', "sh", word(to)], {}).catch(() => null);
+  saving--;
   // 3: changed here, but another desktop did not answer.
   if (r?.code === 3) notify({ title: "Changed on this computer only", timeout: 4000 });
   else if (r?.code !== 0) notify({ title: "Could not save the work or personal setting", timeout: 4000 });

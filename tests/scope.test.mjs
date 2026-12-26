@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { resetHerdr } from "./herdr-stub.mjs";
 import { build, step } from "../helm/engines/spaces/order.js";
 import { word, hidesPersonal, loadScope, setScope } from "../helm/engines/scope.js";
-import { personalAway } from "../helm/engines/spaces/live.js";
+import { personalAway, outOfSight } from "../helm/engines/spaces/live.js";
 import { setPersonal, folders, saveEdit, toggle } from "../helm/engines/spaces/folders.js";
 
 const H = globalThis.__herdr;
@@ -20,6 +20,11 @@ test("work only: a personal folder and its spaces leave the list and are counted
   assert.equal(r.personalWaiting, 1);
   assert.equal(r.seen.length, 4);
   assert.equal(step(r.seen, "a", 1), "d");
+});
+
+test("a hidden space with an open question counts as waiting, whatever its status", () => {
+  const r = build(input([S("a"), S("b", { status: "done" }), S("c", { status: "blocked" })], { asking: new Set(["a", "b", "c"]) }));
+  assert.equal(r.personalWaiting, 2);
 });
 
 test("everything shown: nothing is hidden, and the switch still has a reason to show", () => {
@@ -64,6 +69,24 @@ test("the file: no file or another word means work", async () => {
   H.files.delete("/sbx/home/.config/view-scope");
   await loadScope();
   assert.equal(hidesPersonal(), true);
+});
+
+test("a read that began before a click does not undo the click", async () => {
+  H.files.set("/sbx/home/.config/view-scope", "all\n");
+  H.exec = async () => ({ code: 0 });
+  const read = loadScope();
+  const click = setScope("work");
+  await read; await click;
+  assert.equal(hidesPersonal(), true);
+});
+
+test("an ask of a hidden or a closed space is out of reach of the keys", () => {
+  H.store.set("helm.folders", { "": { list: [{ id: "p", personal: true }], of: { b: "p" }, at: 1 } });
+  H.spaces = [S("a"), S("b")];
+  const away = outOfSight();
+  assert.deepEqual(["a", "b", "gone"].map((id) => away.has(id)), [false, true, true]);
+  H.store.set("helm.scope", "all");
+  assert.equal(outOfSight().has("gone"), false);
 });
 
 test("the switch runs view-scope, and says when it could not save", async () => {
