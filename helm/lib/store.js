@@ -19,6 +19,7 @@ export const KEYS = {
   migrated: "helm.migrated",
   timeline: "helm.timeline",
   machines: "helm.machines",
+  scope: "helm.scope",
 };
 
 // Keys owned by Herdr or by other layouts' mods. helm reads them, and writes space.colors and

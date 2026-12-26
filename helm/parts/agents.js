@@ -12,6 +12,7 @@ import { agents, terminals, panes, focused, spaces, run, theme, setAgentOrder, o
 import { icon, hoverBg, programIcon, statusMark, menuKey, menuRows } from "../lib/ui.js";
 import { narrow, toggleSidebar } from "../lib/layout.js";
 import { KEYS, read, prefs, setPref } from "../lib/store.js";
+import { personalAway } from "../engines/spaces/live.js";
 import { duration } from "../lib/time.js";
 import { machineOf } from "../lib/names.js";
 import { RANK, SORTS, kidStatus, tree, ordered, groups, labels } from "../engines/agents.js";
@@ -51,9 +52,9 @@ export class Agents {
     const t = theme();
     const rail = narrow();
     const sort = sortOf(), byPriority = sort.id === "priority";
-    const all = terminals();
+    const all = terminals(), away = personalAway();
     const changed = read(KEYS.changed, {});
-    const { list, pinned, rest, urgency, listed } = ordered(agents(), all, changed, byPriority, rail);
+    const { list, pinned, rest, urgency, listed } = ordered(agents().filter((a) => !away.has(a.space)), all, changed, byPriority, rail);
     setAgentOrder(list.map((a) => a.address));
     const shown = focused()?.agent;
     const now = Date.now();

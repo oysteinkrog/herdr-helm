@@ -10,6 +10,7 @@ import { readState, update, statusOf, msgOf, reportOf, wizardOn, logAnswer, MAX_
 import { normalize, parseScreen, parseLastMessage } from "./parse.js";
 import { dialogAsk, stoppedAsk, turnAsk, dialogId, stoppedId, turnId } from "./sources.js";
 import { Classifier } from "./classify.js";
+import { personalAway } from "../spaces/live.js";
 
 export const MAX_CHECKED = 300;
 export const GONE_MS = 3000;
@@ -103,10 +104,10 @@ export class Engine extends Classifier {
     const looking = (address) => focused()?.terminal === address;
     for (const a of out.healed) logAnswer(a, this.config, a.answered_at, "picked up late");
     for (const t of out.toCheck) this.checkTurn(t, agentList.find((x) => x.address === t.address) ?? null, cx);
-    for (const ask of out.stopped) if (this.config?.toast && !looking(ask.address)) notify({ title: `${ask.agent} stopped`, body: ask.question, level: "warning", timeout: 5000, action: OPEN });
+    for (const ask of out.stopped) if (this.config?.toast && !looking(ask.address) && !personalAway().has(ask.space)) notify({ title: `${ask.agent} stopped`, body: ask.question, level: "warning", timeout: 5000, action: OPEN });
     for (const ask of out.fresh) {
       if (ask.kind !== "STOPPED") this.enrich(ask.id, cx);
-      if (this.config?.toast !== false && !this.notified.has(ask.id) && !looking(ask.address)) {
+      if (this.config?.toast !== false && !this.notified.has(ask.id) && !looking(ask.address) && !personalAway().has(ask.space)) {
         this.notified.add(ask.id);
         notify({ title: `${ask.agent} is asking`, body: ask.question || "needs your input", level: "warning", timeout: 5000, action: OPEN });
       }
@@ -202,7 +203,7 @@ export class Engine extends Classifier {
         const ask = turnAsk(t, agent, model, message, Date.now());
         let added = false;
         update((s) => { if (!s.asks.some((a) => a.id === key)) { s.asks.unshift(ask); added = true; } });
-        if (added && this.config?.toast && focused()?.terminal !== t.address) notify({ title: `${ask.agent} is asking`, body: ask.question, level: "warning", timeout: 5000, action: OPEN });
+        if (added && this.config?.toast && !personalAway().has(ask.space) && focused()?.terminal !== t.address) notify({ title: `${ask.agent} is asking`, body: ask.question, level: "warning", timeout: 5000, action: OPEN });
       } catch { /* a read or a parse failed: the turn stays checked */ }
       finally { this.checking.delete(key); cx.notify(); }
     });

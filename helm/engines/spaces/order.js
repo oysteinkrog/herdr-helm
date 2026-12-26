@@ -21,7 +21,9 @@ export function machineLoading(m, known, layouts) {
 // in: { spaces, panes, known (hc machine ls, no temporary ones), layouts (machines()),
 //       foldersOf(machine), machinesFolded (Set), hideFrozen, frozen (Set of space ids),
 //       linksOf(machine) (tree.js links, optional), spacesFolded (Set of space ids, optional) }
-// out: { items, seen, hiddenFrozen }
+//       hidePersonal (leave out the spaces of folders marked personal, optional)
+// out: { items, seen, hiddenFrozen, hiddenPersonal (Set of space ids), personalWaiting (how many
+//        of those wait for an answer), hasPersonal (there is a personal folder, also an empty one) }
 //   items: { type: "machine" | "folder" | "space" | "loading" | "empty", ... } in drawing order;
 //          a space item also has depth (levels under its parent spaces), kids (spaces under it),
 //          folded (its children are folded away) and kidStatus (the most urgent status under it)
@@ -33,15 +35,25 @@ export function build(input) {
   const spacesFolded = input.spacesFolded ?? new Set();
   const seen = [];
   let hiddenFrozen = 0;
+  const hidePersonal = Boolean(input.hidePersonal);
+  const hiddenPersonal = new Set();
+  let personalWaiting = 0, hasPersonal = false;
   // A frozen space the list leaves out now: hiding is on and it is not the one in front.
   const away = (w) => hideFrozen && !w.active && frozen.has(w.id);
   const up = parents(sp.map((w) => ({ w })), linksOf);
 
-  const foldered = (rows, machine, { guests = [], nested = false, hidden = false } = {}) => {
+  const foldered = (rows, machine, { guests = [], nested = false, hidden = false, personal = false } = {}) => {
     // One folder's spaces (or the ones in none) as a tree: a child of a folded parent is not
     // shown; a hidden frozen parent takes no indent, so its children move up a level.
-    const drawTree = (inside, gone) => {
-      const list = arrange(inside, up);
+    const drawTree = (all, gone, personal) => {
+      // Personal spaces go before the tree is drawn, all but the one in front.
+      const kept = personal && hidePersonal ? all.filter((r) => r.w.active) : all;
+      for (const r of all) if (!kept.includes(r)) {
+        hiddenPersonal.add(r.w.id);
+        if (r.w.status === "blocked") personalWaiting++;
+        seen.push({ id: r.w.id, machine: r.w.machine ?? null, shown: false, folder: r.folder, parent: up.get(r.w.id) ?? null });
+      }
+      const list = arrange(kept, up);
       const at = new Map(list.map((e) => [e.r.w.id, e]));
       const depthOf = new Map(), foldedAway = new Map();
       for (const e of list) {
@@ -81,25 +93,28 @@ export function build(input) {
         const visitors = guests.filter((g) => g.folder === folder.id);
         const counted = [...inside, ...visitors.flatMap((g) => g.rows)];
         const gone = hidden || folder.folded;
+        const own = personal || folder.personal === true;
+        if (own) hasPersonal = true;
+        const noHead = own && hidePersonal && !counted.some((r) => r.w.active);
         // A folder that holds only hidden frozen spaces goes too.
         const allAway = counted.length > 0 && counted.every((r) => away(r.w));
         return [
-          ...(hidden || allAway ? [] : [{ type: "folder", key: `folder-${key(machine)}-${folder.id}`, folder, machine, n, nested, spaces: counted.map((r) => r.w) }]),
-          ...drawTree(inside, gone),
-          ...visitors.flatMap((g) => machineSection(g.m, g.rows, { nested: true, hidden: gone })),
+          ...(hidden || allAway || noHead ? [] : [{ type: "folder", key: `folder-${key(machine)}-${folder.id}`, folder, machine, n, nested, spaces: counted.map((r) => r.w) }]),
+          ...drawTree(inside, gone, own),
+          ...visitors.flatMap((g) => machineSection(g.m, g.rows, { nested: true, hidden: gone || noHead, personal: own })),
         ];
       }),
-      ...drawTree(placed.filter((r) => !r.folder), hidden),
+      ...drawTree(placed.filter((r) => !r.folder), hidden, personal),
     ];
   };
 
-  const machineSection = (m, mine, { nested = false, guests = [], hidden = false } = {}) => {
+  const machineSection = (m, mine, { nested = false, guests = [], hidden = false, personal = false } = {}) => {
     const machine = known.find((k) => k.name === m);
     const connected = !m || machine?.state === "connected";
     const folded = machinesFolded.has(m);
     const head = { type: "machine", key: `machine-${m ?? "local"}`, machine: m, nested, connected, state: machine?.state ?? null, folded };
     // Always built, so `seen` has every space even when the machine is folded.
-    const body = mine.length || guests.length ? foldered(mine, m, { guests, nested, hidden: hidden || folded })
+    const body = mine.length || guests.length ? foldered(mine, m, { guests, nested, hidden: hidden || folded, personal })
       : [machineLoading(m, known, layouts) ? { type: "loading", key: `loading-${m ?? "local"}`, machine: m } : { type: "empty", key: `empty-${m ?? "local"}`, machine: m, nested }];
     return hidden ? [] : [head, ...(folded ? [] : body)];
   };
@@ -122,7 +137,7 @@ export function build(input) {
   } else {
     items = [...machineSection(null, here, { guests: housed }), ...loose.flatMap((g) => machineSection(g.m, g.rows))];
   }
-  return { items, seen, hiddenFrozen };
+  return { items, seen, hiddenFrozen, hiddenPersonal, personalWaiting, hasPersonal };
 }
 
 const key = (machine) => machine ?? "local";

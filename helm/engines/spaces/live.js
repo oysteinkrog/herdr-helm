@@ -7,6 +7,7 @@ import { folders } from "./folders.js";
 import { links } from "./tree.js";
 import { frozenSpaces } from "../freeze.js";
 import { KEYS, read, prefs } from "../../lib/store.js";
+import { hidesPersonal } from "../scope.js";
 
 export function liveList() {
   const p = prefs();
@@ -19,12 +20,16 @@ export function liveList() {
     foldersOf: folders,
     machinesFolded: new Set(p.machinesFolded ?? []),
     hideFrozen: Boolean(p.hideFrozen),
+    hidePersonal: hidesPersonal(),
     linksOf: links,
     spacesFolded: new Set(p.spacesFolded ?? []),
     frozen,
   });
   return { ...list, frozen };
 }
+
+// The spaces the lists leave out as personal now (a Set of ids), for the asks and the agents.
+export const personalAway = () => (hidesPersonal() ? liveList().hiddenPersonal : new Set());
 
 // The avatar colour of every space: kept in shared "space.colors" (Herdr's picker and spaces
 // mods read it too). A new space gets the colour fewest spaces have; spaces named "~" get none.

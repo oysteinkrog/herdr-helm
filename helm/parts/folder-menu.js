@@ -1,5 +1,5 @@
-// A folder's right-click menu (popup, 210 x 160): colour swatches, New space here, Edit folder…,
-// Delete folder. Up and down move the selection, Enter picks, Escape closes.
+// A folder's right-click menu (popup, 210 x 190): colour swatches, New space here, Edit folder…,
+// Mark as personal or work, Delete folder. Up and down move the selection, Enter picks, Escape closes.
 //
 // From herdr-space-folders at 63a78b2 (MIT); see NOTICE. Changed for helm: a part of its own,
 // keyboard use, the hover rule.
@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { theme, openOverlay, closeOverlay } from "herdr";
 import { menuKey, menuRows } from "../lib/ui.js";
-import { folders, newSpaceIn, paint, remove } from "../engines/spaces/folders.js";
+import { folders, newSpaceIn, paint, remove, setPersonal } from "../engines/spaces/folders.js";
 import { MARK } from "./spaces.js";
 
 export class FolderMenu {
@@ -26,9 +26,11 @@ export class FolderMenu {
 
   items() {
     const { id, machine } = this;
+    const personal = folders(machine).list.find((x) => x.id === id)?.personal === true;
     return [
       { label: "New space here", icon: "plus", act: () => newSpaceIn(machine, id) },
       { label: "Edit folder…", icon: "settings", act: () => openOverlay({ mod: "helm", kind: "dialog", width: 460, props: { part: "folder-edit", folder: id, machine } }) },
+      { label: personal ? "Mark as work" : "Mark as personal", icon: "layers", act: () => setPersonal(machine, id, !personal) },
       { label: "Delete folder", icon: "close", act: () => remove(machine, id) },
     ];
   }

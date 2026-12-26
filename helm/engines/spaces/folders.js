@@ -124,6 +124,12 @@ export function paint(machine, id, color) {
   save(machine, { ...f, list: f.list.map((x) => (x.id === id ? { ...x, color } : x)) });
 }
 
+// Personal folders are left out of the lists while view-scope says work (engines/scope.js).
+export function setPersonal(machine, id, on) {
+  const f = folders(machine);
+  save(machine, { ...f, list: f.list.map((x) => (x.id === id ? { ...x, personal: on } : x)) });
+}
+
 export function toggle(machine, id) {
   const f = folders(machine);
   save(machine, { ...f, list: f.list.map((x) => (x.id === id ? { ...x, folded: !x.folded } : x)) });

@@ -177,8 +177,9 @@ export class Delivery {
 
   // `helm.asks-accept`: the newest waiting ask in scope, answered with the option its agent
   // recommends (or the first, for an approval). spaceId null means every space.
-  accept(spaceId, cx) {
-    const ask = readState().asks.find((a) => a.state === "pending" && (!spaceId || a.space === spaceId) && a.options.length && a.kind !== "UNCLEAR");
+  // `away`: spaces hidden as personal; a key never answers an ask that is not on screen.
+  accept(spaceId, cx, away = new Set()) {
+    const ask = readState().asks.find((a) => a.state === "pending" && !away.has(a.space) && (!spaceId || a.space === spaceId) && a.options.length && a.kind !== "UNCLEAR");
     if (ask) return this.answer(ask, ask.options[ask.recommended ?? 0], cx);
     return null;
   }

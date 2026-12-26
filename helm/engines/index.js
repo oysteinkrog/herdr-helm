@@ -7,6 +7,8 @@ import { Engine as AsksEngine } from "./asks/detect.js";
 import { Delivery } from "./asks/deliver.js";
 import { readState, loadConfig } from "./asks/state.js";
 import { prefs } from "../lib/store.js";
+import { loadScope } from "./scope.js";
+import { personalAway } from "./spaces/live.js";
 
 // The agent that has waited longest, then the next one each time from there, then round again:
 // one per agent, in any space on any machine. null when nobody waits.
@@ -22,6 +24,9 @@ export function nextWaiting(asks, here) {
 export function startEngines(cx, commands) {
   // The old mods' saved state, copied once (PLAN.md 3.1).
   cx.spawn(async (cx) => { if (await migrate().catch(() => false)) cx.notify(); });
+  const scope = (cx) => cx.spawn(async () => { await loadScope(); });
+  scope(cx);
+  cx.timer.every(1000, scope);
   const spacesEngine = new SpacesEngine();
   spacesEngine.start(cx);
   new AgentsEngine().start(cx);
@@ -35,14 +40,15 @@ export function startEngines(cx, commands) {
 
   if (commands) Object.assign(commands.extra, {
     "next-waiting": () => {
-      const to = nextWaiting(readState().asks, focused()?.terminal ?? focused()?.address ?? null);
+      const away = personalAway();
+      const to = nextWaiting(readState().asks.filter((a) => !away.has(a.space)), focused()?.terminal ?? focused()?.address ?? null);
       if (to) run("agent.focus", { terminal: to });
       else notify({ title: "Nobody is waiting", timeout: 2500 });
     },
     "asks-recheck": () => asks.recheck(),
     "asks-accept": (cx) => {
       const spaceId = prefs().asksScope === "all" ? null : spaces().find((s) => s.active)?.id ?? focused()?.space ?? null;
-      delivery.accept(spaceId, cx);
+      delivery.accept(spaceId, cx, personalAway());
     },
   });
   return { spaces: spacesEngine, asks, delivery };

@@ -10,6 +10,7 @@ import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, focused, theme, checking } from "herdr";
 import { icon, hoverBg, spinner, programIcon } from "../lib/ui.js";
 import { prefs, setPref } from "../lib/store.js";
+import { personalAway } from "../engines/spaces/live.js";
 import { readState, update, age, loadConfig } from "../engines/asks/state.js";
 import { Delivery, questionsOf, setAsk } from "../engines/asks/deliver.js";
 
@@ -145,9 +146,9 @@ export class Asks {
   }
 
   render() {
-    const t = theme(), now = Date.now(), all = this.all;
+    const t = theme(), now = Date.now(), all = this.all, away = personalAway();
     const space = spaces().find((s) => s.active), spaceId = space?.id ?? focused()?.space;
-    const { pending, done, today } = sortAsks(readState().asks, spaceId, all, now);
+    const { pending, done, today } = sortAsks(readState().asks.filter((a) => !away.has(a.space)), spaceId, all, now);
     const toggle = (id, label, on, fn) => div().id(id).h(20).px(7).flex_none().flex().items_center().rounded(5).text_size(11).cursor_pointer()
       .bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.dim).hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { fn(); cx.notify(); }).child(label);
     return v_flex().id("asks").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)

@@ -54,10 +54,13 @@ test("the folder menu picks by keys and paints by swatch", () => {
   resetHerdr({ store: new Map([[KEYS.folders, { "": { list: [{ id: "f1", name: "A" }], of: { s1: "f1" } } }]]) });
   const m = new FolderMenu();
   m.init({ folder: "f1", machine: null }, null);
-  assert.deepEqual(m.items().map((i) => i.label), ["New space here", "Edit folder…", "Delete folder"]);
+  assert.deepEqual(m.items().map((i) => i.label), ["New space here", "Edit folder…", "Mark as personal", "Delete folder"]);
   m.pick(1);
   assert.equal(H.overlays.at(-1).props.part, "folder-edit");
   m.pick(2);
+  assert.equal(H.store.get(KEYS.folders)[""].list[0].personal, true);
+  assert.equal(m.items()[2].label, "Mark as work");
+  m.pick(3);
   assert.deepEqual(H.store.get(KEYS.folders)[""].list, []);
   assert.deepEqual(H.store.get(KEYS.folders)[""].of, {});
 });

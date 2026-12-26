@@ -10,6 +10,7 @@ import { icon } from "../lib/ui.js";
 import { claimHost, releaseHost } from "../engines/host.js";
 import { startEngines } from "../engines/index.js";
 import { Commands } from "../engines/commands.js";
+import { personalAway } from "../engines/spaces/live.js";
 
 // The palette key from keys.json, written for this platform ("Ctrl+Shift+P").
 export function paletteHint(list, platform) {
@@ -41,7 +42,8 @@ export class Status {
     this.commands.track();
     const t = theme();
     const space = spaces().find((s) => s.active);
-    const list = agents();
+    const away = personalAway();
+    const list = agents().filter((a) => !away.has(a.space));
     const needs = list.filter((a) => a.status === "blocked").length;
     const label = (name, text) => h_flex().gap(6).items_center().child(svg(icon(name)).size(13)).child(text);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)

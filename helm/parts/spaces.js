@@ -16,6 +16,7 @@ import { icon, hoverBg, iconButton, spinner } from "../lib/ui.js";
 import { narrow } from "../lib/layout.js";
 import { FOREIGN, KEYS, read, prefs, setPref } from "../lib/store.js";
 import { liveList } from "../engines/spaces/live.js";
+import { hidesPersonal, setScope } from "../engines/scope.js";
 import { folders, folderOf, newSpaceIn, drop, reorder, toggle } from "../engines/spaces/folders.js";
 import { GitTracker, where, tail } from "../engines/spaces/git.js";
 import { links, parents, setParent, under } from "../engines/spaces/tree.js";
@@ -128,7 +129,7 @@ export class Spaces {
         cx.notify();
       })
       .on_click(() => toggle(machine, f.id))
-      .on_mouse_down("right", () => openOverlay({ mod: "helm", kind: "popup", width: 210, height: 160, props: { part: "folder-menu", folder: f.id, machine } }));
+      .on_mouse_down("right", () => openOverlay({ mod: "helm", kind: "popup", width: 210, height: 190, props: { part: "folder-menu", folder: f.id, machine } }));
     const tile = h_flex().size(14).flex_none().rounded(4).items_center().justify_center().bg(f.color ? (MARK[f.color] ?? f.color) : t.dim)
       .child(svg(icon("folder")).size(10).text_color("#ffffff"));
     if (rail) return head.justify_center().child(tile);
@@ -290,7 +291,8 @@ export class Spaces {
     const t = theme();
     const rail = narrow();
     this.ps = panes();
-    const { items, hiddenFrozen } = liveList();
+    const { items, hiddenFrozen, hiddenPersonal, personalWaiting, hasPersonal } = liveList();
+    const workOnly = hidesPersonal();
     this.scheduled = scheduledSpaces(terminals(), read(FOREIGN.schedule, {}));
     const colors = shared(FOREIGN.spaceColors) ?? {};
     const hiding = Boolean(prefs().hideFrozen);
@@ -324,6 +326,13 @@ export class Spaces {
           .on_click(() => setPref("hideFrozen", false))
           .child(svg(icon("snowflake")).size(12).flex_none())
           .when(!rail, (el) => el.child(`${hiddenFrozen} frozen hidden`))))
+        // Work only, or everything (engines/scope.js). Only here once a folder is marked personal.
+        .when(hasPersonal, (el) => el.child(h_flex().id("personal-scope").mt(4).h(24).flex_none().pl(8).gap(7).items_center()
+          .rounded(7).cursor_pointer().text_size(12).text_color(t.dim).hover((s) => s.bg(hoverBg(t, "chrome")).text_color(t.foreground))
+          .on_click(() => { setScope(workOnly ? "all" : "work"); })
+          .child(svg(icon("layers")).size(12).flex_none().when(workOnly && personalWaiting > 0, (s) => s.text_color(t.blocked)))
+          .when(!rail, (el) => el.child(workOnly ? `${hiddenPersonal.size} personal hidden` : "Hide personal"))
+          .when(!rail && workOnly && personalWaiting > 0, (el) => el.child(div().text_color(t.blocked).child(`· ${personalWaiting} ${personalWaiting === 1 ? "waits" : "wait"} for you`)))))
         // Killed spaces are gone from Herdr; this row opens their list, where Revive brings one back.
         .when(killed > 0, (el) => el.child(h_flex().id("killed-open").mt(4).h(24).flex_none().pl(8).gap(7).items_center()
           .rounded(7).cursor_pointer().text_size(12).text_color(t.dim).hover((s) => s.bg(hoverBg(t, "chrome")).text_color(t.foreground))
