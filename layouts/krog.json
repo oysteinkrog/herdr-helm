@@ -181,6 +181,16 @@
                           "part": "artifacts"
                         }
                       }
+                    },
+                    {
+                      "id": "my-questions",
+                      "type": "block",
+                      "content": {
+                        "mod": "helm",
+                        "props": {
+                          "part": "questions"
+                        }
+                      }
                     }
                   ],
                   "active": "files"

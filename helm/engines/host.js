@@ -19,6 +19,7 @@ export const COMMANDS = {
   "panel-files": "status",
   "panel-changes": "status",
   "panel-artifacts": "status",
+  "panel-questions": "status",
   "next-waiting": "status",
   "asks-recheck": "status",
   "asks-accept": "status",
@@ -28,6 +29,10 @@ export const COMMANDS = {
   "artifacts-search": "artifacts",
   "artifacts-links": "artifacts",
   "artifacts-latest": "artifacts",
+  "questions-refresh": "questions",
+  "questions-scope": "questions",
+  "questions-all": "questions",
+  "questions-search": "questions",
 };
 
 export const ownerOf = (command) => COMMANDS[command] ?? null;

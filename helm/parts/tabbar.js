@@ -10,7 +10,7 @@ import { h_flex, ScrollHandle } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, focused, checking } from "herdr";
 import { icon, hoverBg, spinner } from "../lib/ui.js";
 import { find } from "../lib/layout.js";
-import { prefs, setPref, FOREIGN } from "../lib/store.js";
+import { prefs, setPref, read, KEYS, FOREIGN } from "../lib/store.js";
 import { readState, loadConfig } from "../engines/asks/state.js";
 import { tabName } from "../lib/names.js";
 
@@ -25,7 +25,7 @@ export function askCounts(asks, spaceId) {
 // panel is enabled, else nothing (closed).
 // Asks and Artifacts are about all spaces, so they stay open across a space switch (pref
 // panelGlobal). Files and Changes show one space's folder, so they are remembered per space.
-export const GLOBAL_PANELS = ["asks", "claude-artifacts"];
+export const GLOBAL_PANELS = ["asks", "claude-artifacts", "my-questions"];
 export const wantedPanel = (panels, id, enabled, global = null) =>
   global && enabled.includes(global) ? global : enabled.includes(panels[id]) ? panels[id] : null;
 
@@ -112,7 +112,7 @@ export class Tabbar {
     };
     const root = layout(), w = window();
     const panel = find(root, "panel"), body = find(root, "panel-body");
-    const enabled = [...(shared(FOREIGN.panels) ?? ["files", "changes"]), "asks", "claude-artifacts"];
+    const enabled = [...(shared(FOREIGN.panels) ?? ["files", "changes"]), "asks", "claude-artifacts", "my-questions"];
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, iconName, badge) => {
       const on = panel && !panel.hidden && body?.active === id;
@@ -130,6 +130,8 @@ export class Tabbar {
     const badge = here + elsewhere ? h_flex().gap(3).items_center()
       .when(here > 0, (el) => el.child(div().h(16).min_w(16).px(5).rounded(8).flex().items_center().justify_center().text_size(10.5).font_semibold().bg(t.blocked).text_color(t.background).child(String(here))))
       .when(elsewhere > 0, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(here ? `+${elsewhere}` : `${elsewhere} elsewhere`))) : null;
+    // Answers to the person's own questions that came while they were elsewhere (engines/questions.js).
+    const unreadAnswers = read(KEYS.questions, {})?.total ?? 0;
     return h_flex().id("tabbar").size_full().min_w(0).px(10).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel((e) => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
@@ -137,6 +139,7 @@ export class Tabbar {
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
       .child(panelButton("asks", `${this.label}/Agents`, "asks", badge))
       .child(panelButton("claude-artifacts", "Artifacts", "artifact"))
+      .child(panelButton("my-questions", "My questions", "question", unreadAnswers ? div().h(16).min_w(16).px(5).rounded(8).flex().items_center().justify_center().text_size(10.5).font_semibold().bg(t.accent).text_color(t.background).child(String(unreadAnswers)) : null))
       .when(enabled.includes("files"), (el) => el.child(panelButton("files", "Files", "file")))
       .when(enabled.includes("changes"), (el) => el.child(panelButton("changes", "Changes", "changes")))
       .when(Boolean(w?.buttons), (el) => el.child(button("minimize", w.platform === "windows" ? svg(icon("win-min")).size(16) : "−", () => run("window.minimize")))

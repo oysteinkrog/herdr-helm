@@ -16,6 +16,7 @@ import { Asks } from "./asks.js";
 import { Tabbar } from "./tabbar.js";
 import { Agents, SortMenu } from "./agents.js";
 import { Artifacts } from "./artifacts.js";
+import { Questions } from "./questions.js";
 
 export const PARTS = {
   brand: Brand,
@@ -37,4 +38,5 @@ export const PARTS = {
   agents: Agents,
   "sort-menu": SortMenu,
   artifacts: Artifacts,
+  questions: Questions,
 };

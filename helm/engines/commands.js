@@ -63,6 +63,7 @@ export class Commands {
       case "panel-files": togglePanel("files"); return true;
       case "panel-changes": togglePanel("changes"); return true;
       case "panel-artifacts": togglePanel("claude-artifacts"); return true;
+      case "panel-questions": togglePanel("my-questions"); return true;
       default:
         if (this.extra[c]) { this.extra[c](cx); return true; }
         return false;

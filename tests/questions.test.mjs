@@ -1,0 +1,122 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { resetHerdr } from "./herdr-stub.mjs";
+import { isQuestion, title, ownWords, shown, isUnread, markSeen, seenKey, unreadCounts, scan } from "../helm/engines/questions.js";
+
+const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "helm", "bin", "questions.py");
+
+test("questions: a question mark or a question opener, in the person's own words only", () => {
+  assert.ok(isQuestion("can we freeze this session now?"));
+  assert.ok(isQuestion("What would happen if I moved a parent project into another group"));
+  assert.ok(isQuestion("ok so how do we do that"));
+  assert.ok(isQuestion("Hvordan virker dette"));
+  assert.ok(!isQuestion("I want the state of asks/artifacts open to be global"));
+  assert.ok(!isQuestion("review all, use oracles"));
+  assert.ok(!isQuestion("do it"));
+  assert.ok(!isQuestion("when I thawed it still has the ice icon"), "a bug report, not a question");
+  assert.ok(isQuestion("when does it run"  + "?"));
+  assert.ok(isQuestion("do you know where it is"));
+  assert.equal(title('<pasted_content id="p">\nFrom manager-agentic: a bug\nmore</pasted_content>'), "[pasted] From manager-agentic: a bug");
+  // A question mark inside pasted material, code or a link is not the person asking.
+  assert.ok(!isQuestion('<pasted_content id="a">Why does it fail?</pasted_content> fix this'));
+  assert.ok(!isQuestion("run `ls?` please"));
+  assert.ok(!isQuestion("see https://x.test/?q=1 and fix it"));
+  assert.equal(ownWords('<hc from="person" at="x">hi</hc>').trim(), "hi");
+});
+
+test("titles: the question sentence of a long message, cut to fit", () => {
+  const long = "So I had an idea about panels. It should list my prompts. How can we do that well? More words.";
+  assert.equal(title(long), "How can we do that well?");
+  assert.equal(title("Do it now."), "Do it now.");
+  assert.equal(title(`why ${"x".repeat(200)}`, 20).length, 20);
+  assert.equal(shown('<pasted_content id="p">log</pasted_content>'), "[pasted] log [/pasted]");
+});
+
+test("unread: only answers after the session was first seen, newer than the last read mark", () => {
+  const p = { id: "u1", answer_ts: 100, state: "answered" };
+  assert.equal(isUnread(p, "s", {}, 50), true);
+  assert.equal(isUnread(p, "s", {}, 100), false, "older than the first scan counts as read");
+  assert.equal(isUnread(p, "s", {}, null), false, "a session never scanned has nothing unread");
+  assert.equal(isUnread(p, "s", { [seenKey("s", "u1")]: 100 }, 50), false);
+  assert.equal(isUnread({ ...p, answer_ts: 120 }, "s", { [seenKey("s", "u1")]: 100 }, 50), true, "a later update makes it unread again");
+  assert.equal(isUnread({ ...p, state: "working" }, "s", {}, 50), false);
+  const seen = markSeen({}, "s", [p, { id: "u2", answer_ts: 0 }]);
+  assert.deepEqual(seen, { "s:u1": 100 });
+});
+
+test("unread counts: questions only, by address, from the read marks in helm.prefs", () => {
+  resetHerdr({});
+  globalThis.__herdr.store.set("helm.prefs", { questionsSince: { s1: 10 }, questionsSeen: { "s1:b": 60 } });
+  const byAddress = { t1: { session: "s1", prompts: [
+    { id: "a", text: "why is it slow?", answer_ts: 50, state: "answered" },
+    { id: "b", text: "how about now?", answer_ts: 60, state: "answered" },
+    { id: "c", text: "do it", answer_ts: 70, state: "answered" },
+  ] } };
+  assert.deepEqual(unreadCounts(byAddress), { total: 1, byAddress: { t1: 1 } });
+});
+
+test("scan: each machine's agents on that machine, through questions.py", async () => {
+  const calls = [];
+  resetHerdr({ exec: async (cmd, args, opts) => {
+    calls.push([opts.on ?? null, args[1].includes("questions.py"), args[3]]);
+    return { code: 0, stdout: JSON.stringify({ terminals: args[3].split(",").map((a) => ({ address: a, prompts: [] })), errors: [] }), stderr: "" };
+  } });
+  const r = await scan(["t1", "box/t7"]);
+  assert.deepEqual(calls, [[null, true, "t1"], ["box", true, "t7"]]);
+  assert.deepEqual(Object.keys(r.byAddress).sort(), ["box/t7", "t1"]);
+});
+
+// ---- questions.py on a made-up transcript --------------------------------------------------------
+
+const human = (uuid, text, ts) => ({ type: "user", uuid, timestamp: ts, origin: { kind: "human" }, message: { role: "user", content: text } });
+const said = (uuid, text, ts, end = false) => ({ type: "assistant", uuid, timestamp: ts, message: { role: "assistant", stop_reason: end ? "end_turn" : "tool_use", content: [{ type: "text", text }] } });
+const tool = (uuid, ts) => ({ type: "assistant", uuid, timestamp: ts, message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", id: "x", name: "Bash", input: {} }] } });
+const result = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "out" }] } });
+const notice = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, origin: { kind: "task-notification" }, message: { role: "user", content: "<task-notification>done</task-notification>" } });
+const ping = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, origin: { kind: "human" }, message: { role: "user", content: '<hc from="t8f agent">New inbox item</hc>' } });
+const meta = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, isMeta: true, message: { role: "user", content: "<system-reminder>x</system-reminder>" } });
+const lines = (...entries) => entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+
+test("questions.py: the person's messages, each with the turn's last text and later updates", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-q-"));
+  try {
+    const t = join(dir, "s.jsonl");
+    writeFileSync(t, lines(
+      human("q1", "why is the build slow?", "2026-12-28T10:00:00Z"),
+      said("a1", "Looking.", "2026-12-28T10:00:01Z"), tool("t1", "2026-12-28T10:00:02Z"), result("r1", "2026-12-28T10:00:03Z"),
+      said("a2", "Started the profile run, I'll report back.", "2026-12-28T10:00:04Z", true),
+      meta("m1", "2026-12-28T10:00:05Z"),
+      notice("n1", "2026-12-28T10:05:00Z"), said("a3", "Linking takes 9 of the 12 minutes.", "2026-12-28T10:05:01Z", true),
+      ping("p1", "2026-12-28T10:06:00Z"), said("a4", "Read the inbox.", "2026-12-28T10:06:01Z", true),
+      human("q2", "do it", "2026-12-28T10:10:00Z"),
+      human("q3", '<hc from="person" at="x">and the tests?</hc>', "2026-12-28T10:11:00Z"),
+      said("a5", "Running them", "2026-12-28T10:11:01Z"),
+    ));
+    const env = { ...process.env, XDG_CACHE_HOME: join(dir, "cache") };
+    const run = (...args) => JSON.parse(execFileSync("python3", ["-I", SCRIPT, ...args], { env }).toString());
+    let ps = run("--transcript", t).prompts;
+    assert.deepEqual(ps.map((p) => [p.id, p.text, p.state, p.updates]), [
+      ["q1", "why is the build slow?", "answered", 2],
+      ["q2", "do it", "no-answer", 0],
+      ["q3", "and the tests?", "working", 0],
+    ]);
+    assert.equal(ps[0].answer, "Read the inbox.", "the preview is the newest text");
+    const d = run("--detail", t, "q1");
+    assert.equal(d.answer, "Started the profile run, I'll report back.");
+    assert.deepEqual(d.updates.map((u) => u.text), ["Linking takes 9 of the 12 minutes.", "Read the inbox."]);
+
+    // More lines later: only the new part is read, and the open turn goes on.
+    appendFileSync(t, lines(said("a6", "All 40 pass.", "2026-12-28T10:12:00Z", true)));
+    ps = run("--transcript", t).prompts;
+    assert.equal(ps[2].state, "answered");
+    assert.equal(ps[2].answer, "All 40 pass.");
+    // A half-written last line waits for the rest.
+    appendFileSync(t, '{"type":"user","uuid":"q4"');
+    assert.equal(run("--transcript", t).prompts.length, 3);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

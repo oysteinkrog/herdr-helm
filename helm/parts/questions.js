@@ -1,0 +1,180 @@
+// The My questions panel: what the person asked their Claude Code agents, each with the agent's
+// answer, for the selected agent, the shown space or every space. A row opens the question and
+// its answers here in the panel, so nothing has to be found in a terminal's long history.
+// Answers that came while the person was elsewhere are unread until opened.
+import { div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { theme, run, checking } from "herdr";
+import { icon, hoverBg, spinner } from "../lib/ui.js";
+import { prefs, setPref } from "../lib/store.js";
+import { ago } from "../engines/artifacts.js";
+import { REFRESH_MS, scopeAgents, scan, detail, rows, title, shown, markRead, noteSessions, markFocused } from "../engines/questions.js";
+
+const SCOPES = [["agent", "Agent"], ["space", "Space"], ["all", "All"]];
+
+export class Questions {
+  init(_p, cx) {
+    this.byAddress = {};
+    this.loading = false;
+    this.error = null;
+    this.query = "";
+    this.open = null;       // { agent, entry, p } of the message shown in full
+    this.full = null;       // its --detail answer, or { error }
+    this.lastKey = "";
+    this.copied = false;
+    this.list = ScrollHandle.new();
+    this.reader = ScrollHandle.new();
+    this.input = InputState.new({ placeholder: "Search your questions and the answers" });
+    this.input.on("change", (_e, cx) => { this.query = this.input.value(); cx.notify(); });
+    if (checking()) return;
+    this.refresh(cx);
+    cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
+  }
+
+  close() { this.list.release(); this.reader.release(); }
+
+  get scope() { const s = prefs().questionsScope; return s === "space" || s === "all" ? s : "agent"; }
+  get everything() { return prefs().questionsAll === true; }
+
+  command(c, cx) {
+    if (c === "questions-refresh") this.refresh(cx, true);
+    else if (c === "questions-scope") this.setScope(SCOPES[(SCOPES.findIndex(([s]) => s === this.scope) + 1) % SCOPES.length][0], cx);
+    else if (c === "questions-all") { setPref("questionsAll", !this.everything); cx.notify(); }
+    else if (c === "questions-search") this.input.focus();
+  }
+
+  setScope(scope, cx) { setPref("questionsScope", scope); this.refresh(cx, true); }
+
+  refresh(cx, force = false) {
+    const list = scopeAgents(this.scope).map((a) => a.address);
+    if (!force && this.loading) return;
+    if (!list.length) { this.byAddress = {}; this.error = null; return; }
+    this.loading = true;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await scan(list);
+        this.byAddress = { ...this.byAddress, ...r.byAddress };
+        this.error = r.errors.length ? r.errors.join("; ") : null;
+        noteSessions(Object.values(r.byAddress), Math.floor(Date.now() / 1000));
+        markFocused(r.byAddress);
+      } catch (e) {
+        this.error = `Scan failed: ${e}`;
+      } finally {
+        this.loading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openRow(row, cx) {
+    this.open = row; this.full = null; this.copied = false;
+    markRead(row.entry.session, row.p);
+    cx.spawn(async (cx) => {
+      this.full = await detail(row.agent.address, row.entry.transcript, row.p.id).catch((e) => ({ error: String(e) }));
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  agentName(agent, entry) { return agent.tab_name || agent.title || entry?.session_name || agent.address; }
+
+  row(r, t, showAgent) {
+    const { p } = r;
+    const mark = p.state === "working" ? spinner(t, 11)
+      : div().size(8).rounded(4).flex_none().bg(r.unread ? t.accent : "transparent").border_1().border_color(r.unread ? t.accent : t.border);
+    const preview = p.state === "working" ? "Working on it…" : p.state === "no-answer" ? "No answer (interrupted or a new message came first)" : p.answer.replace(/\s+/g, " ");
+    return v_flex().id(`q-${r.agent.address}-${p.id}`).px(8).py(6).gap(2).rounded(7).cursor_pointer().flex_none()
+      .hover((s) => s.bg(hoverBg(t, "background")))
+      .on_click((_e, cx) => this.openRow(r, cx))
+      .child(h_flex().gap(8).items_center()
+        .child(div().w(12).flex_none().flex().justify_center().child(mark))
+        .child(div().flex_1().min_w(0).truncate().text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold()).child(title(p.text) || "(empty)"))
+        .when(p.updates > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${p.updates}`)))
+        .child(div().flex_none().w(30).text_right().text_size(11).text_color(t.dim).child(ago(p.ts))))
+      .child(h_flex().pl(20).gap(6).items_center()
+        .when(showAgent, (e) => e.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(this.agentName(r.agent, r.entry))))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(preview)));
+  }
+
+  // The message in full: the question, the answer, the later updates.
+  reading(t) {
+    const { agent, entry, p } = this.open;
+    const f = this.full;
+    const block = (label, when, text, accent) => v_flex().gap(4).flex_none()
+      .child(h_flex().gap(6).items_center()
+        .child(div().text_size(11).font_semibold().text_color(accent ? t.accent : t.dim).child(label))
+        .child(div().text_size(11).text_color(t.dim).child(when ? ago(when) : "")))
+      .child(v_flex().gap(2).text_size(12.5).text_color(t.foreground)
+        .children(String(text).split("\n").map((line, i) => div().id(`l-${label}-${i}`).min_h(16).child(line || " "))));
+    const answerText = f?.answer || (p.state === "working" ? "Working on it…" : "No answer.");
+    const copy = div().id("q-copy").px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(this.copied ? t.done ?? t.accent : t.muted)
+      .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
+      .on_click((_e, cx) => {
+        const parts = [f?.answer, ...(f?.updates ?? []).map((u) => u.text)].filter(Boolean);
+        if (!parts.length) return;
+        cx.write_to_clipboard(parts.join("\n\n"));
+        this.copied = true; cx.notify();
+      }).child(this.copied ? "Copied" : "Copy answer");
+    const goTo = div().id("q-goto").px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(t.muted)
+      .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
+      .on_click(() => run("agent.focus", { terminal: agent.address })).child("Go to agent");
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().h(36).flex_none().px(10).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().id("q-back").px(6).py(2).rounded(5).cursor_pointer().text_size(12).text_color(t.muted)
+          .hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
+          .on_click((_e, cx) => { this.open = null; this.full = null; cx.notify(); }).child("‹ Back"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(this.agentName(agent, entry)))
+        .child(copy).child(goTo))
+      .child(v_flex().id("q-reader").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.reader).p(12).gap(14)
+        .when(Boolean(f?.error), (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(f.error)))
+        .when(!f, (e) => e.child(h_flex().gap(6).items_center().child(spinner(t, 12)).child(div().text_size(11.5).text_color(t.dim).child("Reading the transcript…"))))
+        .child(block("You asked", p.ts, shown(f?.question ?? p.text), false))
+        .when(!f?.error, (e) => e.child(block("Answer", f?.answer_ts ?? p.answer_ts, answerText, true)))
+        .children((f?.updates ?? []).map((u, i) => block(`Later update ${i + 1}`, u.ts, u.text, true))));
+  }
+
+  render(cx) {
+    const t = theme();
+    const agentList = scopeAgents(this.scope);
+    const key = `${this.scope}|${agentList.map((a) => `${a.address}:${a.status}`).join(",")}`;
+    if (key !== this.lastKey) { this.lastKey = key; this.refresh(cx, true); }
+    const list = rows(agentList, this.byAddress, { questionsOnly: !this.everything, query: this.query });
+    const unread = list.filter((r) => r.unread).length;
+    const showAgent = this.scope !== "agent";
+
+    const toggle = (id, label, on, action) => div().id(id).px(7).py(2).rounded(4).cursor_pointer().text_size(10.5)
+      .bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.dim).hover((s) => s.bg(on ? t.selected : hoverBg(t, "background")))
+      .on_click((_e, cx) => { if (!on) action(cx); cx.notify(); }).child(label);
+    const group = (children) => h_flex().p(2).gap(1).rounded(6).border_1().border_color(t.border).children(children);
+
+    const header = h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(div().font_semibold().child("My questions"))
+      .when(unread > 0, (e) => e.child(div().h(16).min_w(16).px(5).rounded(8).flex().items_center().justify_center().text_size(10.5).font_semibold().bg(t.accent).text_color(t.background).child(String(unread))))
+      .child(div().flex_1())
+      .child(group([
+        toggle("q-only", "Questions", !this.everything, () => setPref("questionsAll", false)),
+        toggle("q-every", "All", this.everything, () => setPref("questionsAll", true)),
+      ]))
+      .child(group(SCOPES.map(([s, label]) => toggle(`q-scope-${s}`, label, this.scope === s, (cx) => this.setScope(s, cx)))))
+      .child(div().id("q-refresh").size(20).flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim).hover((s) => s.bg(hoverBg(t, "background")))
+        .on_click((_e, cx) => this.refresh(cx, true))
+        .child(this.loading ? spinner(t, 12) : svg(icon("refresh")).size(12)));
+
+    const searchBar = h_flex().flex_none().px(8).pt(8).pb(4)
+      .child(h_flex().id("q-search").flex_1().min_w(0).h(30).px(9).gap(7).items_center().rounded(8).border_1().border_color(t.border).bg(t.background).cursor_text()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(svg(icon("search")).size(13).flex_none().text_color(t.dim))
+        .child(Input.new(this.input).flex_1().h_full().text_size(12.5).text_color(t.foreground)));
+
+    const empty = !agentList.length ? "No Claude Code agent here yet."
+      : !list.length ? (this.query ? "Nothing matches." : this.everything ? "No messages yet." : "No questions yet. Switch to All to see every message you sent.") : null;
+    const body = v_flex().id("q-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.list).p(6).gap(1)
+      .when(Boolean(this.error), (el) => el.child(div().p(10).text_color(t.ansi1).text_size(11).child(this.error)))
+      .when(Boolean(empty), (el) => el.child(div().p(10).text_color(t.dim).text_size(12).child(empty)))
+      .children(list.slice(0, 200).map((r) => this.row(r, t, showAgent)));
+
+    return v_flex().id("questions").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .child(header)
+      .child(this.open ? this.reading(t) : v_flex().flex_1().min_h(0).child(searchBar).child(body));
+  }
+}

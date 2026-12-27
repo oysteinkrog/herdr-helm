@@ -20,6 +20,8 @@ export const KEYS = {
   timeline: "helm.timeline",
   machines: "helm.machines",
   scope: "helm.scope",
+  // My questions: unread answer counts only ({ total, byAddress }), never text.
+  questions: "helm.questions",
 };
 
 // Keys owned by Herdr or by other layouts' mods. helm reads them, and writes space.colors and
