@@ -7,7 +7,7 @@
 // helm.prefs, helm.artifacts-* commands, the scroll rule (PLAN.md 2.6a), the hover rule, icons.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { theme, shared, checking } from "herdr";
+import { theme, shared, checking, exec } from "herdr";
 import { icon, hoverBg, spinner } from "../lib/ui.js";
 import { prefs, setPref } from "../lib/store.js";
 import { REFRESH_MS, ago, spaceAgents, shownAgents, scan, search, tag } from "../engines/artifacts.js";
@@ -33,15 +33,32 @@ export class Artifacts {
     this.handle = cx?.focus_handle?.() ?? null;
     this.input = InputState.new({ placeholder: "Search artifacts and links" });
     this.input.on("change", (_e, cx) => { this.query = this.input.value(); this.selected = 0; cx.notify(); });
-    this.input.on("submit", (_e, cx) => { const r = this.results()[this.selected]; if (r) cx.open_url(r.url); });
+    this.input.on("submit", (_e, cx) => { const r = this.results()[this.selected]; if (r) this.open(r.url, cx); });
     this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
     this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
     if (checking()) return;
+    this.findOpener();
     this.refresh(cx);
     cx.timer.every(REFRESH_MS, (cx) => this.refresh(cx));
   }
 
   close() { this.list.release(); this.found.release(); }
+
+  // A machine can put herdr-open-url on PATH to choose where these links open (the dotfiles one
+  // sends them to the work Chrome profile, where claude.ai is signed in). Without it, links go
+  // to the system default.
+  findOpener() {
+    exec("sh", ["-c", "command -v herdr-open-url"], { timeout: 5000 })
+      .then((r) => { this.opener = r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null; })
+      .catch(() => { this.opener = null; });
+  }
+
+  open(url, cx) {
+    if (!this.opener || !/^https?:\/\/[^\s/]+/.test(url)) { cx.open_url(url); return; }
+    exec(this.opener, [url], { timeout: 10000 }).then((r) => {
+      if (r.code !== 0) this.error = `herdr-open-url failed (${r.code}): ${r.stderr.trim()}`;
+    }).catch((e) => { this.error = `herdr-open-url failed: ${e}`; });
+  }
 
   get scope() { return prefs().artifactsScope === "space" ? "space" : "agent"; }
 
@@ -56,7 +73,7 @@ export class Artifacts {
       else for (const a of this.shown()) this.linksOpen[a.address] = !this.linksOpen[a.address];
     } else if (c === "artifacts-latest") {
       const first = this.shown().map((a) => this.byAddress[a.address]).find((e) => e?.published?.length);
-      if (first) cx.open_url(first.published[0].url);
+      if (first) this.open(first.published[0].url, cx);
     }
   }
 
@@ -116,7 +133,7 @@ export class Artifacts {
     const published = a.publishes > 0 || Boolean(a.summarized);
     return h_flex().id(`art-${a.url}`).h(30).pl(8 + indent).pr(6).gap(8).items_center().rounded(7).cursor_pointer().flex_none()
       .hover((s) => s.bg(hoverBg(t, "background"))).on_hover(this.hoverRow(a.url))
-      .on_click((_e, cx) => cx.open_url(a.url))
+      .on_click((_e, cx) => this.open(a.url, cx))
       .child(svg(icon("artifact")).size(14).flex_none().text_color(published ? t.accent : t.dim))
       .child(div().flex_1().min_w(0).truncate().text_color(published ? t.foreground : t.muted).child(a.title || a.url))
       .child(div().flex_none().w(46).text_right().text_size(11).text_color(published && a.version ? t.muted : t.dim).child(tag(a)))
@@ -127,7 +144,7 @@ export class Artifacts {
   linkRow(l, t, indent) {
     return h_flex().id(`link-${l.url}`).h(30).pl(8 + indent).pr(6).gap(8).items_center().rounded(7).cursor_pointer()
       .hover((s) => s.bg(hoverBg(t, "background"))).on_hover(this.hoverRow(l.url))
-      .on_click((_e, cx) => cx.open_url(l.url))
+      .on_click((_e, cx) => this.open(l.url, cx))
       .child(svg(icon("link")).size(13).flex_none().text_color(t.muted))
       .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(l.title || l.url))
       .when(Boolean(l.host) && l.title !== l.host && !l.title.startsWith(l.host), (e) => e.child(div().flex_none().max_w(120).truncate().text_size(11).text_color(t.dim).child(l.host)))
@@ -146,7 +163,7 @@ export class Artifacts {
     const label = artifact ? tag(r.item) : "";
     return h_flex().id(`result-${r.kind}-${r.url}`).h(46).px(8).gap(9).items_center().rounded(7).cursor_pointer()
       .when(on, (e) => e.bg(t.selected))
-      .on_click((_e, cx) => cx.open_url(r.url))
+      .on_click((_e, cx) => this.open(r.url, cx))
       .on_hover((hovered, cx) => { if (hovered && this.selected !== i) { this.selected = i; cx.notify(); } })
       .child(svg(icon(artifact ? "artifact" : "link")).size(14).flex_none().text_color(artifact ? t.accent : t.muted))
       .child(v_flex().flex_1().min_w(0).gap(1)
