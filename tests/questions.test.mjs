@@ -101,14 +101,14 @@ test("questions.py: the person's messages, each with the turn's last text and la
     const run = (...args) => JSON.parse(execFileSync("python3", ["-I", SCRIPT, ...args], { env }).toString());
     let ps = run("--transcript", t).prompts;
     assert.deepEqual(ps.map((p) => [p.id, p.text, p.state, p.updates]), [
-      ["q1", "why is the build slow?", "answered", 2],
+      ["q1", "why is the build slow?", "answered", 1],
       ["q2", "do it", "no-answer", 0],
       ["q3", "and the tests?", "working", 0],
     ]);
-    assert.equal(ps[0].answer, "Read the inbox.", "the preview is the newest text");
+    assert.equal(ps[0].answer, "Linking takes 9 of the 12 minutes.", "the preview is the newest text; the inbox ping's reply is not an update");
     const d = run("--detail", t, "q1");
     assert.equal(d.answer, "Started the profile run, I'll report back.");
-    assert.deepEqual(d.updates.map((u) => u.text), ["Linking takes 9 of the 12 minutes.", "Read the inbox."]);
+    assert.deepEqual(d.updates.map((u) => u.text), ["Linking takes 9 of the 12 minutes."]);
 
     // More lines later: only the new part is read, and the open turn goes on.
     appendFileSync(t, lines(said("a6", "All 40 pass.", "2026-12-28T10:12:00Z", true)));
@@ -118,5 +118,41 @@ test("questions.py: the person's messages, each with the turn's last text and la
     // A half-written last line waits for the rest.
     appendFileSync(t, '{"type":"user","uuid":"q4"');
     assert.equal(run("--transcript", t).prompts.length, 3);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+const queued = (uuid, text, ts, mode = "prompt", origin = { kind: "human" }) => ({ type: "attachment", uuid, timestamp: ts, attachment: { type: "queued_command", commandMode: mode, origin, prompt: text } });
+
+test("questions.py: mid-turn messages, reactions, interrupts, slash commands, long pastes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-q-"));
+  try {
+    const t = join(dir, "s.jsonl");
+    const paste = "x ".repeat(1500);
+    writeFileSync(t, lines(
+      human("q1", "what is slow?", "2026-12-28T10:00:00Z"),
+      said("a1", "Looking.", "2026-12-28T10:00:01Z"),
+      queued("q2", "and is the cache on?", "2026-12-28T10:00:02Z"),                     // typed while it worked
+      queued("n0", "<task-notification>x</task-notification>", "2026-12-28T10:00:03Z", "task-notification", { kind: "task-notification" }),
+      said("a2", "Linking is slow, and the cache is off.", "2026-12-28T10:00:04Z", true),
+      human("r1", '<hc from="person" reaction="👍" to="Linking is slow"/>', "2026-12-28T10:01:00Z"), // a reaction
+      said("a3", "<hc no-reply/>", "2026-12-28T10:01:01Z", true),
+      human("q3", "why did it fail?", "2026-12-28T10:02:00Z"),
+      said("a4", "Checking", "2026-12-28T10:02:01Z"),
+      human("x1", "[Request interrupted by user]", "2026-12-28T10:02:05Z"),               // Esc
+      human("q4", `<pasted_content id="p">${paste}</pasted_content> why does this fail?`, "2026-12-28T10:03:00Z"),
+      said("a5", "A missing file.", "2026-12-28T10:03:01Z", true),
+      human("c1", "<command-name>/compact</command-name>", "2026-12-28T10:04:00Z"),        // a slash command
+      said("a6", "Compacted.", "2026-12-28T10:04:01Z", true),
+    ));
+    const env = { ...process.env, XDG_CACHE_HOME: join(dir, "cache") };
+    const ps = JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--transcript", t], { env }).toString()).prompts;
+    assert.deepEqual(ps.map((p) => [p.id, p.state]), [["q1", "answered"], ["q2", "answered"], ["q3", "answered"], ["q4", "answered"]]);
+    assert.equal(ps[1].answer, "Linking is slow, and the cache is off.", "the rest of the turn answers the mid-turn question");
+    assert.equal(ps[1].updates, 0, "a queued task notice is not the person's");
+    assert.equal(ps[1].answer, "Linking is slow, and the cache is off.", "a reaction's no-reply does not replace the answer");
+    assert.equal(ps[2].answer, "Checking", "an interrupt ends the turn; nothing spins");
+    assert.ok(isQuestion(ps[3].own), "the question after a long paste is found in the person's own words");
+    assert.equal(ps[3].answer, "A missing file.", "a slash command's output is not a later update");
+    assert.equal(ps[3].updates, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

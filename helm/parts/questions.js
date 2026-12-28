@@ -45,34 +45,58 @@ export class Questions {
 
   setScope(scope, cx) { setPref("questionsScope", scope); this.refresh(cx, true); }
 
+  // One scan at a time: a forced refresh while one runs asks for one more when it ends, so an
+  // older scan can never finish last and put back old data.
   refresh(cx, force = false) {
+    if (checking()) return;
+    if (this.loading) { if (force) this.again = true; return; }
     const list = scopeAgents(this.scope).map((a) => a.address);
-    if (!force && this.loading) return;
     if (!list.length) { this.byAddress = {}; this.error = null; return; }
-    this.loading = true;
+    this.loading = true; this.again = false;
     cx.spawn(async (cx) => {
       try {
         const r = await scan(list);
-        this.byAddress = { ...this.byAddress, ...r.byAddress };
+        const keep = new Set(list);
+        this.byAddress = Object.fromEntries(Object.entries({ ...this.byAddress, ...r.byAddress }).filter(([a]) => keep.has(a)));
         this.error = r.errors.length ? r.errors.join("; ") : null;
         noteSessions(Object.values(r.byAddress), Math.floor(Date.now() / 1000));
-        markFocused(r.byAddress);
+        markFocused(this.byAddress);
+        this.followOpen(cx);
       } catch (e) {
         this.error = `Scan failed: ${e}`;
       } finally {
         this.loading = false;
+        if (this.again) this.refresh(cx, true);
         cx.notify();
       }
+    });
+  }
+
+  // The message shown in full, after a scan: if its answer moved on, read it again.
+  followOpen(cx) {
+    if (!this.open) return;
+    const now = this.byAddress[this.open.agent.address]?.prompts?.find((p) => p.id === this.open.p.id);
+    if (!now) return;
+    const was = this.open.p;
+    if (now.state === was.state && now.answer_ts === was.answer_ts && now.updates === was.updates) return;
+    this.open = { ...this.open, p: now };
+    markRead(this.open.entry.session, now);
+    this.load(this.open, cx);
+  }
+
+  load(row, cx) {
+    cx.spawn(async (cx) => {
+      const full = await detail(row.agent.address, row.entry.transcript, row.p.id).catch((e) => ({ error: String(e) }));
+      if (this.open?.p.id !== row.p.id || this.open?.agent.address !== row.agent.address) return; // another row was opened since
+      this.full = full;
+      cx.notify();
     });
   }
 
   openRow(row, cx) {
     this.open = row; this.full = null; this.copied = false;
     markRead(row.entry.session, row.p);
-    cx.spawn(async (cx) => {
-      this.full = await detail(row.agent.address, row.entry.transcript, row.p.id).catch((e) => ({ error: String(e) }));
-      cx.notify();
-    });
+    this.load(row, cx);
     cx.notify();
   }
 
@@ -88,7 +112,7 @@ export class Questions {
       .on_click((_e, cx) => this.openRow(r, cx))
       .child(h_flex().gap(8).items_center()
         .child(div().w(12).flex_none().flex().justify_center().child(mark))
-        .child(div().flex_1().min_w(0).truncate().text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold()).child(title(p.text) || "(empty)"))
+        .child(div().flex_1().min_w(0).truncate().text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold()).child(r.title || title(p.text) || "(empty)"))
         .when(p.updates > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${p.updates}`)))
         .child(div().flex_none().w(30).text_right().text_size(11).text_color(t.dim).child(ago(p.ts))))
       .child(h_flex().pl(20).gap(6).items_center()
@@ -106,7 +130,7 @@ export class Questions {
         .child(div().text_size(11).text_color(t.dim).child(when ? ago(when) : "")))
       .child(v_flex().gap(2).text_size(12.5).text_color(t.foreground)
         .children(String(text).split("\n").map((line, i) => div().id(`l-${label}-${i}`).min_h(16).child(line || " "))));
-    const answerText = f?.answer || (p.state === "working" ? "Working on it…" : "No answer.");
+    const answerText = f?.answer || (!f && p.answer) || (p.state === "working" ? "Working on it…" : "No answer.");
     const copy = div().id("q-copy").px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(this.copied ? t.done ?? t.accent : t.muted)
       .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
       .on_click((_e, cx) => {

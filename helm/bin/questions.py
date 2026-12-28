@@ -18,13 +18,15 @@ Nothing is written anywhere else. Standard library only.
 from __future__ import annotations
 
 import hashlib
+import re
+import tempfile
 import importlib.util
 import json
 import os
 import sys
 from datetime import datetime
 
-PARSER_VERSION = 1
+PARSER_VERSION = 3
 HEAD = 1200          # characters of a question kept in the list
 ANSWER_HEAD = 400    # characters of an answer kept in the list
 KEEP = 300           # newest messages per session in the list
@@ -84,23 +86,70 @@ def strip_person_tags(text: str) -> str:
     return s.strip()
 
 
-def classify_user(d: dict) -> str:
-    """'skip' (tool result, meta, summary), 'human' (the person typed it) or 'other' (a turn
-    started by something else: a task notice, another session, an injected ping)."""
-    msg = d.get("message") or {}
-    content = msg.get("content")
-    if has_tool_result(content) or d.get("isMeta") or d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly") or d.get("isSidechain"):
+def entry_text(d: dict) -> str:
+    """The text of a user entry, or of a message the person typed while the agent worked (stored
+    as an attachment, `queued_command`)."""
+    if d.get("type") == "attachment":
+        a = d.get("attachment") or {}
+        return content_text(a.get("prompt")) if isinstance(a, dict) else ""
+    return content_text((d.get("message") or {}).get("content"))
+
+
+def user_kind(d: dict) -> str:
+    """What a user or queued entry is:
+    'skip'      tool results, meta, summaries, side chains
+    'human'     the person typed it (also mid-turn)
+    'other'     a turn started by the session's own background work finishing (a task notice):
+                its text is a later update of the open message
+    'stop'      also: a ping or message from another agent, or the session reaper; that work is
+                not an answer to the person, so the open message takes no more updates
+    'quiet'     the person's reaction or empty input: no new message, and the agent's reply to it
+                ("<hc no-reply/>") is not an answer
+    'stop'      the person interrupted the turn, or ran a slash command: the open message is done
+    """
+    if d.get("type") == "attachment":
+        a = d.get("attachment") or {}
+        # A queued task notice joins the turn that is running; it starts no turn of its own.
+        if not isinstance(a, dict) or a.get("type") != "queued_command" or a.get("isMeta") or a.get("commandMode") != "prompt":
+            return "skip"
+        origin = a.get("origin")
+    else:
+        msg = d.get("message") or {}
+        if has_tool_result(msg.get("content")) or d.get("isMeta") or d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly"):
+            return "skip"
+        origin = d.get("origin")
+    if d.get("isSidechain"):
         return "skip"
-    text = content_text(content).lstrip()
-    origin = d.get("origin")
+    text = entry_text(d).lstrip()
     kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "task-notification" or (kind is None and text.startswith("<task-notification")):
+        return "other"
     if kind not in (None, "human"):
-        return "other"
-    if not text or text.startswith(INJECTED_PREFIXES):
-        return "other"
-    if kind is None and text.startswith("<") and not text.startswith("<hc from=\"person\""):
-        return "other"
+        return "stop"
+    if text.startswith("[Request interrupted by user"):
+        return "stop"
+    if text.startswith(("<command-name>", "<command-message>", "<local-command")):
+        return "stop"
+    if text.startswith(INJECTED_PREFIXES):
+        return "stop"
+    if kind is None and text.startswith("<") and not text.startswith("<hc "):
+        return "stop"
+    if not own_text(strip_person_tags(text)).strip():
+        return "quiet"
     return "human"
+
+
+# Herdr chat control lines: reactions, reply-to, no-reply. Not words of anyone.
+HC_TAG = re.compile(r"<hc\b[^>]*/>|<hc (?:from=\"person\"|reply-to=)[^>]*>|</hc>")
+HC_TASK = re.compile(r"<hc task=[^>]*>.*?</hc>", re.S)
+PASTED = re.compile(r"<pasted_content[^>]*>.*?(?:</pasted_content>|$)", re.S)
+CODE = re.compile(r"```.*?(?:```|$)", re.S)
+
+
+def own_text(text: str) -> str:
+    """The person's own words in a message: without chat control tags, task blocks, pasted
+    material or code. Questions are looked for here, so a question after a long paste is found."""
+    return CODE.sub(" ", PASTED.sub(" ", HC_TASK.sub(" ", HC_TAG.sub(" ", text)))).strip()
 
 
 def new_state() -> dict:
@@ -117,44 +166,54 @@ def feed(state: dict, line: bytes, offset: int) -> None:
         return
     kind = d.get("type")
     prompts = state["prompts"]
-    if kind == "user":
-        c = classify_user(d)
+    p = prompts[state["open"]] if state["open"] is not None else None
+    if kind in ("user", "attachment"):
+        c = user_kind(d)
         if c == "skip":
+            return
+        if c == "quiet":
+            state["segment"] = "ignore"
+            return
+        if c == "stop":
+            if p:
+                p["closed"] = True
+                p["busy"] = False
+            state["open"] = None
+            state["segment"] = None
             return
         if c == "human":
             uid = d.get("uuid") or ""
             if uid and uid in state["ids"]:
                 return  # a resumed session repeats old entries
-            text = strip_person_tags(content_text((d.get("message") or {}).get("content")))
-            if not text:
-                return
-            if state["open"] is not None:
-                prompts[state["open"]]["closed"] = True
+            text = strip_person_tags(entry_text(d))
+            if p:
+                p["closed"] = True
+                p["busy"] = False
             prompts.append({
-                "id": uid, "ts": parse_ts(d.get("timestamp")), "text": text[:HEAD], "len": len(text), "off": offset,
-                "answer": None, "updates": [], "done": False, "closed": False,
+                "id": uid, "ts": parse_ts(d.get("timestamp")), "text": text[:HEAD], "own": own_text(text)[:HEAD],
+                "len": len(text), "off": offset, "answer": None, "updates": [], "busy": True, "closed": False,
             })
             state["ids"].append(uid)
             state["open"] = len(prompts) - 1
             state["segment"] = "main"
-        elif state["open"] is not None:
+        elif p:
             state["segment"] = "update"
-            prompts[state["open"]]["updates"].append(None)
+            p["updates"].append(None)
+            p["busy"] = True
         return
-    if kind != "assistant" or state["open"] is None or d.get("isSidechain"):
+    if kind != "assistant" or p is None or d.get("isSidechain"):
         return
     msg = d.get("message") or {}
+    if d.get("isApiErrorMessage") or msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
+        p["busy"] = False
     text = content_text(msg.get("content")).strip()
-    p = prompts[state["open"]]
-    ended = msg.get("stop_reason") == "end_turn"
-    if text:
-        piece = {"ts": parse_ts(d.get("timestamp")), "head": text[:ANSWER_HEAD], "len": len(text), "off": offset}
-        if state["segment"] == "main":
-            p["answer"] = piece
-        elif p["updates"]:
-            p["updates"][-1] = piece
-    if ended and state["segment"] == "main":
-        p["done"] = True
+    if not text or not HC_TAG.sub("", text).strip() or d.get("isApiErrorMessage") or state["segment"] == "ignore":
+        return
+    piece = {"ts": parse_ts(d.get("timestamp")), "head": text[:ANSWER_HEAD], "len": len(text), "off": offset}
+    if state["segment"] == "main":
+        p["answer"] = piece
+    elif state["segment"] == "update" and p["updates"]:
+        p["updates"][-1] = piece
 
 
 def parse_incremental(path: str, state: dict | None) -> dict:
@@ -199,10 +258,10 @@ def cached_state(path: str) -> dict:
     if state.get("offset") != before:
         try:
             os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
-            tmp = cf + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            # A unique temp file (mode 600): the panel and the host engine may scan at once.
+            fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(state, fh)
-            os.chmod(tmp, 0o600)
             os.replace(tmp, cf)
         except OSError:
             pass
@@ -211,21 +270,14 @@ def cached_state(path: str) -> dict:
 
 def listing(state: dict) -> list[dict]:
     out = []
-    prompts = state["prompts"][-KEEP:]
-    last = len(prompts) - 1
-    for i, p in enumerate(prompts):
+    for p in state["prompts"][-KEEP:]:
         ups = [u for u in p["updates"] if u]
-        if p["answer"] and (p["done"] or p["closed"]):
-            st = "answered"
-        elif p["closed"] or i < last:
-            st = "answered" if p["answer"] else "no-answer"
-        else:
-            st = "working"
         # The preview is the newest text: a later update often holds the real answer ("started it").
         pieces = ([p["answer"]] if p["answer"] else []) + ups
         latest = max(pieces, key=lambda x: x["ts"]) if pieces else None
+        st = "working" if p["busy"] and not p["closed"] else "answered" if pieces else "no-answer"
         out.append({
-            "id": p["id"], "ts": p["ts"], "text": p["text"], "long": p["len"] > len(p["text"]), "state": st,
+            "id": p["id"], "ts": p["ts"], "text": p["text"], "own": p.get("own", p["text"]), "long": p["len"] > len(p["text"]), "state": st,
             "answer": latest["head"] if latest else "", "answer_ts": latest["ts"] if latest else 0,
             "updates": len(ups),
         })
@@ -238,7 +290,7 @@ def read_text_at(fh, off: int) -> str:
         d = json.loads(fh.readline())
     except (ValueError, UnicodeDecodeError):
         return ""
-    return content_text((d.get("message") or {}).get("content")).strip()
+    return entry_text(d).strip() if isinstance(d, dict) else ""
 
 
 def detail(path: str, pid: str) -> dict:
@@ -271,16 +323,19 @@ def main(argv: list[str]) -> int:
         if not isinstance(detail_, dict):
             out["errors"].append(f"{address}: hc get failed")
             continue
-        session = art.claude_session_in(detail_)
         entry = {"address": address, "session": None, "session_name": "", "transcript": "", "prompts": []}
-        if session:
-            sid = session["sessionId"]
-            entry["session"] = sid
-            entry["session_name"] = session.get("name") or ""
-            path = art.transcript_path(sid)
-            entry["transcript"] = path
-            if path:
-                entry["prompts"] = listing(cached_state(path))
+        try:
+            session = art.claude_session_in(detail_)
+            if session:
+                sid = session["sessionId"]
+                entry["session"] = sid
+                entry["session_name"] = session.get("name") or ""
+                path = art.transcript_path(sid)
+                entry["transcript"] = path
+                if path:
+                    entry["prompts"] = listing(cached_state(path))
+        except Exception as e:  # one bad session must not hide the others
+            out["errors"].append(f"{address}: {type(e).__name__}")
         out["terminals"].append(entry)
     json.dump(out, sys.stdout)
     return 0
