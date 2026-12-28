@@ -16,6 +16,7 @@ import { personalAway } from "../engines/spaces/live.js";
 import { duration } from "../lib/time.js";
 import { machineOf } from "../lib/names.js";
 import { RANK, SORTS, kidStatus, tree, ordered, groups, labels } from "../engines/agents.js";
+import { tooltip as helperTip } from "../engines/helper-asks.js";
 
 const sortOf = () => SORTS.find((s) => s.id === prefs().agentsSort) ?? SORTS[0];
 
@@ -54,6 +55,16 @@ export class Agents {
     const sort = sortOf(), byPriority = sort.id === "priority";
     const all = terminals(), away = personalAway();
     const changed = read(KEYS.changed, {});
+    // Helpers that wait at a permission prompt (engines/helper-asks.js): the terminal's own
+    // status doesn't show them.
+    const helperWaits = read(KEYS.helperAsks, {}).byAddress ?? {};
+    const waitMark = (a) => {
+      const w = helperWaits[a.address];
+      if (!w?.length) return null;
+      return div().id(`hw-${a.address}`).flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold()
+        .text_color(t.blocked).flex().items_center().tooltip(helperTip(w))
+        .child(w.length > 1 ? `${w.length} helpers wait` : "Helper waits");
+    };
     const { list, pinned, rest, urgency, listed } = ordered(agents().filter((a) => !away.has(a.space)), all, changed, byPriority, rail);
     setAgentOrder(list.map((a) => a.address));
     const shown = focused()?.agent;
@@ -126,6 +137,7 @@ export class Agents {
         .when(subs.length > 0, (el) => el.child(fold(a, subs)))
         .when(this.hovered === a.address, (el) => el.child(pin))
         .when(this.hovered !== a.address && Boolean(when), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))
+        .when(Boolean(waitMark(a)), (el) => el.child(waitMark(a)))
         .child(statusMark(t, a.status, byPriority && !isPinned));
     };
 

@@ -22,6 +22,8 @@ export const KEYS = {
   scope: "helm.scope",
   // My questions: unread answer counts only ({ total, byAddress }), never text.
   questions: "helm.questions",
+  // Helpers that wait at a permission prompt ({ byAddress }: helper and tool names, never the command).
+  helperAsks: "helm.helperAsks",
 };
 
 // Keys owned by Herdr or by other layouts' mods. helm reads them, and writes space.colors and

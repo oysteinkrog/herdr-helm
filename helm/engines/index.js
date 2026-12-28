@@ -3,6 +3,7 @@ import { spaces, focused, notify, run } from "herdr";
 import { SpacesEngine } from "./spaces/engine.js";
 import { AgentsEngine } from "./agents.js";
 import { QuestionsEngine } from "./questions.js";
+import { HelperAsksEngine } from "./helper-asks.js";
 import { migrate } from "./migrate.js";
 import { Engine as AsksEngine } from "./asks/detect.js";
 import { Delivery } from "./asks/deliver.js";
@@ -32,6 +33,7 @@ export function startEngines(cx, commands) {
   spacesEngine.start(cx);
   new AgentsEngine().start(cx);
   new QuestionsEngine().start(cx);
+  new HelperAsksEngine().start(cx);
 
   const asks = new AsksEngine();
   const config = (cx) => cx.spawn(async (cx) => { asks.config = await loadConfig(); asks.reset(); cx.notify(); });
