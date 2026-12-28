@@ -105,8 +105,9 @@ export class Questions {
 
   row(r, t, showAgent) {
     const { p } = r;
-    const mark = p.state === "working" ? spinner(t, 11)
-      : div().size(8).rounded(4).flex_none().bg(r.unread ? t.accent : "transparent").border_1().border_color(r.unread ? t.accent : t.border);
+    // A read row's dot is an empty ring: no bg at all ("transparent" is not a color here).
+    const dot = div().size(8).rounded(4).flex_none().border_1().border_color(r.unread ? t.accent : t.border);
+    const mark = p.state === "working" ? spinner(t, 11) : r.unread ? dot.bg(t.accent) : dot;
     const preview = p.state === "working" ? "Working on it…" : p.state === "no-answer" ? "No answer (interrupted or a new message came first)" : p.answer.replace(/\s+/g, " ");
     return v_flex().id(`q-${r.agent.address}-${p.id}`).px(8).py(6).gap(2).rounded(7).cursor_pointer().flex_none()
       .hover((s) => s.bg(hoverBg(t, "background")))
