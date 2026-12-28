@@ -45,8 +45,13 @@ test("unread: only answers after the session was first seen, newer than the last
   assert.equal(isUnread(p, "s", { [seenKey("s", "u1")]: 100 }, 50), false);
   assert.equal(isUnread({ ...p, answer_ts: 120 }, "s", { [seenKey("s", "u1")]: 100 }, 50), true, "a later update makes it unread again");
   assert.equal(isUnread({ ...p, state: "working" }, "s", {}, 50), false);
-  const seen = markSeen({}, "s", [p, { id: "u2", answer_ts: 0 }]);
-  assert.deepEqual(seen, { "s:u1": 100 });
+  assert.deepEqual(markSeen({}, "s", [p, { id: "u2", answer_ts: 0 }]), { seen: { "s:u1": 100 }, floor: 0 });
+  // Past the cap, the newest dropped mark becomes the floor, and answers at or before it stay read.
+  const many = Array.from({ length: 601 }, (_, i) => ({ id: `m${i}`, answer_ts: 1000 + i }));
+  const r = markSeen({}, "s", many);
+  assert.equal(Object.keys(r.seen).length, 600);
+  assert.equal(r.floor, 1000);
+  assert.equal(isUnread({ id: "m0", answer_ts: 1000, state: "answered" }, "s", r.seen, 50, r.floor), false);
 });
 
 test("unread counts: questions only, by address, from the read marks in helm.prefs", () => {
