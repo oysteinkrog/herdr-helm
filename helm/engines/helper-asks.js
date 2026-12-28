@@ -58,7 +58,7 @@ export class HelperAsksEngine {
     cx.spawn(async () => {
       try {
         for (const m of list) {
-          const r = await exec("sh", ["-c", `exec python3 -I ${scriptFor(m)}`], m ? { on: m, timeout: 60000 } : { timeout: 60000 }).catch(() => null);
+          const r = await exec("sh", ["-c", `exec python3 -I ${scriptFor(m)}`], m ? { on: m, timeout: 120000 } : { timeout: 120000 }).catch(() => null);
           // A machine that failed this time keeps its last result.
           if (!r || r.code !== 0) continue;
           try { this.last.set(m, JSON.parse(r.stdout).open ?? []); } catch { /* keep the last */ }
