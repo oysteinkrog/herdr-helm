@@ -124,27 +124,76 @@ def claude_pid(session):
     return 0
 
 
+def flat(s):
+    """A command with no spaces, quotes or backslashes, and without the "< /dev/null" Claude puts in:
+    the same text whether it is the hook's input or the shell's quoted argv."""
+    s = s.replace("< /dev/null", "").replace("</dev/null", "")
+    return re.sub(r"[\s'\"\\]+", "", s)
+
+
+def command_of(req):
+    if req.get("tool_name") != "Bash" or not isinstance(req.get("tool_input"), dict):
+        return ""
+    return flat(str(req["tool_input"].get("command") or ""))
+
+
+def started(p):
+    """When process p started, in seconds since the epoch; 0 if unknown."""
+    try:
+        with open(f"/proc/{p}/stat", "rb") as f:
+            ticks = int(f.read().rsplit(b")", 1)[1].split()[19])
+        with open("/proc/stat", "rb") as f:
+            boot = next(int(x.split()[1]) for x in f if x.startswith(b"btime "))
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 0
+
+
+def runs(pid, cmd, since, used):
+    """A shell that the session's Claude started after the prompt runs this very command: it was
+    allowed and still runs. One process stands for one request (used)."""
+    if not pid or len(cmd) < 3:
+        return False
+    want = cmd.encode("utf-8", "replace")
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or p in used:
+            continue
+        try:
+            with open(f"/proc/{p}/stat", "rb") as f:
+                ppid = int(f.read().rsplit(b")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        if ppid != pid:
+            continue
+        line = cmdline(p).replace(b"\0", b" ").decode("utf-8", "replace")
+        if want.decode() in flat(line) and started(p) >= since - 5:
+            used.add(p)
+            return True
+    return False
+
+
 def screen(terminal, cache):
-    """Whether Claude's permission dialog is on the terminal's screen now ("Do you want to ...",
-    then its numbered choices), and the main agent's own prompt isn't the one asking (its status
-    is blocked then; the person already sees "Needs you"). None when the screen can't be read."""
+    """The main terminal now: "blocked" (the main agent's own prompt; the person already sees
+    "Needs you"), "dialog" (Claude's permission dialog is on the screen: a foreground helper's),
+    "clear", or None when it can't be read. A background helper's prompt is not drawn on the
+    main screen. agent-inbox types its notice and presses Enter, which would answer a dialog on
+    the screen, so a note goes out only when it is "clear"."""
     if terminal in cache:
         return cache[terminal]
-    shown = None
+    got = None
     try:
         g = subprocess.run(["hc", "get", terminal, "--json"], capture_output=True, text=True, timeout=10)
         st = json.loads(g.stdout).get("status") if g.returncode == 0 else None
         if (st.get("state") if isinstance(st, dict) else st) == "blocked":
-            shown = False
-        else:
+            got = "blocked"
+        elif g.returncode == 0:
             r = subprocess.run(["hc", "read", terminal], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
-                text = r.stdout
-                shown = bool(ASKING.search(text) and CHOICE.search(text))
+                got = "dialog" if ASKING.search(r.stdout) and CHOICE.search(r.stdout) else "clear"
     except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
-        shown = None
-    cache[terminal] = shown
-    return shown
+        got = None
+    cache[terminal] = got
+    return got
 
 
 def scan(log):
@@ -251,6 +300,7 @@ def new_requests(state, prefixes, taken):
                 "log": log,
                 "use": use,
                 "pid": claude_pid(session),
+                "command": command_of(req),
             }
         except (OSError, ValueError, TypeError, AttributeError, UnicodeError):
             continue
@@ -314,9 +364,9 @@ def save(state):
     os.replace(tmp, STATE)
 
 
-def status(e, t, taken, screens):
-    """'done'; 'hidden' (not on screen now: allowed and running, queued, or the screen can't be
-    read; kept, and its note too); or 'open'."""
+def status(e, t, taken, screens, used):
+    """'done'; 'hidden' (its command runs, so it was allowed; or the main agent is blocked on its
+    own prompt, which the person already sees; kept, and its note too); or 'open'."""
     if t - e.get("since", t) > KEEP:
         return "done"
     if e.get("pid"):
@@ -335,7 +385,9 @@ def status(e, t, taken, screens):
                 return "done"  # no call in the log is this request's
     if e.get("use") and finished(found, e["use"]):
         return "done"
-    return "open" if screen(e["terminal"], screens) is True else "hidden"
+    if runs(e.get("pid") or 0, e.get("command") or "", e.get("since", 0), used):
+        return "hidden"
+    return "hidden" if screen(e["terminal"], screens) == "blocked" else "open"
 
 
 def public(rid, e, t):
@@ -360,7 +412,7 @@ def run(dry):
             state = {}
         taken = {e.get("use") for e in state.values() if isinstance(e, dict) and e.get("use")}
         state.update(new_requests(state, prefixes, taken))
-        out, errors, sent, screens = [], [], [], {}
+        out, errors, sent, screens, used = [], [], [], {}, set()
         for rid, e in list(state.items()):
             try:
                 if not isinstance(e, dict) or is_held(str(e.get("session") or ""), prefixes):
@@ -371,14 +423,14 @@ def run(dry):
                     if not os.path.exists(os.path.join(REQ, rid + ".json")):
                         del state[rid]
                     continue
-                st = status(e, t, taken, screens)
+                st = status(e, t, taken, screens, used)
                 if st == "done":
                     e["done"] = True
                     continue
                 if st == "hidden":
                     continue
                 waited = int(t - e["since"])
-                if waited >= WAIT and not e.get("noted") and e.get("tries", 0) < 3:
+                if waited >= WAIT and not e.get("noted") and e.get("tries", 0) < 3 and screen(e["terminal"], screens) == "clear":
                     if dry:
                         sent.append({"id": rid, "terminal": e["terminal"], "helper": e["helper"], "tool": e["tool"]})
                     else:

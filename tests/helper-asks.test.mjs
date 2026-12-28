@@ -43,12 +43,12 @@ function world() {
   // hc get: the terminal's status (file "status"); hc read: its screen (file "screen").
   const screenFile = join(dir, "screen"), statusFile = join(dir, "status");
   writeFileSync(statusFile, "working");
-  writeFileSync(screenFile, DIALOG);
+  writeFileSync(screenFile, WORKING);
   writeFileSync(join(bin, "hc"), `#!/bin/sh\ncase "$1" in\n get) printf '{"where":"other space / tab","status":{"state":"%s"}}\\n' "$(cat "${statusFile}")";;\n read) cat "${screenFile}";;\n *) exit 1;;\nesac\n`);
   for (const f of ["agent-inbox", "agent-terminal", "hc"]) chmodSync(join(bin, f), 0o755);
   writeFileSync(join(home, ".claude", "sessions", "1.json"), JSON.stringify({ sessionId: "s1", name: "my-session", pid: process.pid }));
   writeFileSync(join(home, ".config", "herdr-helm", "held-sessions"), "s2held\n");
-  const T0 = 1_800_000_000;
+  const T0 = Math.floor(Date.now() / 1000) - 3000;
   const log = (helper) => join(proj, "s1", "subagents", `agent-${helper}.jsonl`);
   const row = (helper, o) => appendFileSync(log(helper), JSON.stringify(o) + "\n");
   const w = {
@@ -119,30 +119,35 @@ test("helper-asks.py: one note after the wait, names only; answered stays answer
   } finally { w.end(); }
 });
 
-test("helper-asks.py: off the screen it hides, two helpers with one command, and past the hook's 30 minutes", async () => {
+test("helper-asks.py: a running command hides one request, no note over a dialog or a block, and past the hook's 30 minutes", async () => {
   const w = world();
   try {
-    const CMD = "cargo build # build-step-x";
+    const CMD = "sleep 120; true # build-step-x";
     w.use("ah-1", "u1", CMD);
     w.use("ah-2", "v1", CMD);
     const a = w.hook(), b = w.hook();
     const ra = w.ask(a, 0, "ah-1", CMD), rb = w.ask(b, 0, "ah-2", CMD);
     await w.tick();
-    // No dialog on the screen (one was allowed and runs): nothing shown, no note.
-    w.screen(WORKING);
-    assert.deepEqual(w.run(400).open, [], "hidden while no dialog is on the screen");
-    assert.equal(w.notes().length, 0);
-    // The main agent's own prompt: the person already sees "Needs you".
+    // One was allowed: its shell, a child of the session's Claude (here, this test), runs the
+    // command. That process stands for one request only.
+    const job = spawn("sh", ["-c", CMD], { stdio: "ignore" });
+    w.kids.push(job);
+    await w.tick();
+    assert.equal(w.run(100).open.length, 1, "one hidden by its running command, one still waits");
+    // A dialog on the screen, or the main agent blocked: agent-inbox's Enter could answer it, so no note.
     w.screen(DIALOG);
+    assert.equal(w.run(400).open.length, 1);
+    assert.equal(w.notes().length, 0, "no note while a dialog is on the screen");
+    w.screen(WORKING);
     w.status("blocked");
-    assert.deepEqual(w.run(420).open, []);
+    assert.deepEqual(w.run(420).open, [], "the main agent's own prompt: the person sees Needs you");
+    assert.equal(w.notes().length, 0);
     w.status("working");
+    job.kill();
+    await w.tick();
     assert.equal(w.run(440).open.length, 2);
     assert.equal(w.notes().length, 2);
-    w.screen(WORKING);
-    assert.deepEqual(w.run(450).open, []);
     w.result("ah-1", "u1");
-    w.screen(DIALOG);
     const r = w.run(500);
     assert.deepEqual(r.open.map((x) => x.helper), ["type-ah-2"], "the other one still waits");
     assert.ok(r.open[0].noted, "and keeps its note");
