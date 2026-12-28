@@ -26,7 +26,7 @@ import os
 import sys
 from datetime import datetime
 
-PARSER_VERSION = 5
+PARSER_VERSION = 6
 HEAD = 1200          # characters of a question kept in the list
 ANSWER_HEAD = 400    # characters of an answer kept in the list
 KEEP = 300           # newest messages per session in the list
@@ -40,7 +40,9 @@ INJECTED_PREFIXES = (
     "<cross-session-message", "<command-name>", "<command-message>", "<local-command", "<bash-input>",
     "<bash-stdout>", "session-reaper check", "Caveat: The messages below",
     # agent-inbox's notice, typed into the terminal by hc-type for another agent's message.
-    "New inbox item for ",
+    "New inbox item for ", "New urgent inbox item",
+    # agent-run's first prompt for a scheduled agent.
+    "Scheduled run of ",
     # helm's helper-asks note ("<hc>t1pn is blocked ..."), and a SendMessage from another session.
     "<hc>", "Another Claude session sent a message",
 )
