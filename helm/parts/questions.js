@@ -4,7 +4,7 @@
 // Answers from the last few days (the person picks 1 to 30) that came while the person was
 // elsewhere are unread until opened or marked read with the row's Read button or Mark all read.
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle, TextView } from "gpui-base";
 import { theme, run, checking } from "herdr";
 import { icon, hoverBg, spinner } from "../lib/ui.js";
 import { prefs, setPref } from "../lib/store.js";
@@ -136,21 +136,20 @@ export class Questions {
   reading(t) {
     const { agent, entry, p } = this.open;
     const f = this.full;
-    const block = (label, when, text, accent) => v_flex().gap(4).flex_none()
-      .child(h_flex().gap(6).items_center()
-        .child(div().text_size(11).font_semibold().text_color(accent ? t.accent : t.dim).child(label))
-        .child(div().text_size(11).text_color(t.dim).child(when ? ago(when) : "")))
-      .child(v_flex().gap(2).text_size(12.5).text_color(t.foreground)
-        .children(String(text).split("\n").map((line, i) => div().id(`l-${label}-${i}`).min_h(16).child(line || " "))));
     const answerText = f?.answer || (!f && p.answer) || (p.state === "working" ? "Working on it…" : "No answer.");
+    // The question, the answer and the updates are one Markdown text in one TextView, so a
+    // single drag (or ctrl-a) selects across all of them and ctrl-c copies them together.
+    const sections = [["You asked", p.ts, shown(f?.question ?? p.text)]];
+    if (!f?.error) sections.push(["Answer", f?.answer_ts ?? p.answer_ts, answerText]);
+    (f?.updates ?? []).forEach((u, i) => sections.push([`Later update ${i + 1}`, u.ts, u.text]));
+    const markdown = sections.map(([label, ts, text]) => `**${label}**${ts ? ` · ${ago(ts)}` : ""}\n\n${String(text || " ")}`).join("\n\n---\n\n");
+    const plain = sections.map(([label, , text]) => `${label}:\n${String(text || "").trim()}`).join("\n\n");
     const copy = div().id("q-copy").px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(this.copied ? t.done ?? t.accent : t.muted)
       .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
       .on_click((_e, cx) => {
-        const parts = [f?.answer, ...(f?.updates ?? []).map((u) => u.text)].filter(Boolean);
-        if (!parts.length) return;
-        cx.write_to_clipboard(parts.join("\n\n"));
+        cx.write_to_clipboard(plain);
         this.copied = true; cx.notify();
-      }).child(this.copied ? "Copied" : "Copy answer");
+      }).child(this.copied ? "Copied" : "Copy all");
     const goTo = div().id("q-goto").px(7).py(3).rounded(5).cursor_pointer().text_size(11).text_color(t.muted)
       .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
       .on_click(() => run("agent.focus", { terminal: agent.address })).child("Go to agent");
@@ -164,9 +163,8 @@ export class Questions {
       .child(v_flex().id("q-reader").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.reader).p(12).gap(14)
         .when(Boolean(f?.error), (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(f.error)))
         .when(!f, (e) => e.child(h_flex().gap(6).items_center().child(spinner(t, 12)).child(div().text_size(11.5).text_color(t.dim).child("Reading the transcript…"))))
-        .child(block("You asked", p.ts, shown(f?.question ?? p.text), false))
-        .when(!f?.error, (e) => e.child(block("Answer", f?.answer_ts ?? p.answer_ts, answerText, true)))
-        .children((f?.updates ?? []).map((u, i) => block(`Later update ${i + 1}`, u.ts, u.text, true))));
+        .child(div().w_full().min_w(0).flex_none().text_size(12.5).text_color(t.foreground)
+          .child(TextView.markdown(`q-text-${agent.address}-${p.id}`, markdown).selectable(true).raw_html(false))));
   }
 
   render(cx) {
