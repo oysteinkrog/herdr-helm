@@ -101,7 +101,14 @@ export class Questions {
     cx.notify();
   }
 
-  agentName(agent, entry) { return agent.tab_name || agent.title || entry?.session_name || agent.address; }
+  // Which session a row is from: its space's name, then the session's own name. A tab name such
+  // as "1" or "2" says nothing, so it comes last, and only adds to a space name when it is a word.
+  agentName(agent, entry) {
+    const tab = agent.tab_name && !/^\d+$/.test(agent.tab_name) ? agent.tab_name : "";
+    const space = agent.space_name || "";
+    if (space) return tab && tab !== space ? `${space} / ${tab}` : space;
+    return entry?.session_name || tab || agent.title || agent.address;
+  }
 
   row(r, t, showAgent) {
     const { p } = r;
@@ -121,7 +128,7 @@ export class Questions {
           .on_click((_e, cx) => { cx.stop_propagation(); markRead(r.entry.session, p); cx.notify(); }).child("Read")))
         .child(div().flex_none().w(30).text_right().text_size(11).text_color(t.dim).child(ago(p.ts))))
       .child(h_flex().pl(20).gap(6).items_center()
-        .when(showAgent, (e) => e.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(this.agentName(r.agent, r.entry))))
+        .when(showAgent, (e) => e.child(div().flex_none().max_w(160).truncate().text_size(11).text_color(t.accent).child(this.agentName(r.agent, r.entry))))
         .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted).child(preview)));
   }
 
@@ -172,7 +179,7 @@ export class Questions {
     const unread = unreadRows.length;
     this.shownRows = unreadRows;
     const days = unreadDays();
-    const showAgent = this.scope !== "agent";
+    const showAgent = true;
 
     const toggle = (id, label, on, action) => div().id(id).px(7).py(2).rounded(4).cursor_pointer().text_size(10.5)
       .bg(on ? t.selected : t.background).text_color(on ? t.foreground : t.dim).hover((s) => s.bg(on ? t.selected : hoverBg(t, "background")))
