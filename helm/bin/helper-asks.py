@@ -8,22 +8,29 @@ waits, so nothing else shows it. The hook's file says only that a prompt was ask
 run on after the prompt was answered in the terminal, and it gives up after 30 minutes while the
 prompt still waits. So each run (helm's engine, every 30 s on each machine):
 
-- picks up new helper requests: the file is there, its hook still runs, and the session is not held;
-- counts one as open until the helper's own log has a result for that call, or a process of the
-  session runs the command (allowed, and still running), or the session's Claude has ended;
+- picks up new helper requests: the file is there, its hook still runs, and the session is not
+  held. Each request is tied to one call in the helper's own log, and a call to one request only;
+- counts one as open until that call has its result, the helper's turn moved on, or the session's
+  Claude has ended. While a child of that Claude runs the command (allowed, still running), it is
+  left out of this run's list but kept;
 - once one has been open for WAIT seconds, leaves one note in the main session's inbox
   (agent-inbox), with the helper's name and the tool's name only, never the command or its output;
 - prints the open ones as JSON for the window, with the same names only.
 
-It answers nothing and changes no request. Its own state is ~/.local/state/herdr-helm/helper-asks.json
-(mode 600; it keeps a piece of the command to find its process). Sessions listed in
-~/.config/herdr-helm/held-sessions (one session id or prefix per line) are left out: their requests
-are dropped as soon as their session id is known, and their logs are never opened. When that file
-exists but can't be read, the run stops.
+A finished request stays in the state, marked done, until its file is gone, so a hook that runs on
+never brings it back. It answers nothing and changes no request. Its own state is
+~/.local/state/herdr-helm/helper-asks.json (mode 600; it keeps a piece of a Bash command, to find
+its process). Sessions listed in ~/.config/herdr-helm/held-sessions (one session id or prefix per
+line) are left out: their requests are dropped as soon as their session id is known, and their
+logs are never opened. When that file exists but can't be read, the run stops.
+
+Not seen: a prompt whose hook ended before the first run after it (30 s); a non-Bash call that runs
+long after it was allowed (shown as waiting); a result row past the last 4 MB of the log (closes it).
 
   helper-asks.py [--dry]     --dry: say which notes it would send, send none, keep no state
 """
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -68,9 +75,9 @@ def is_held(session, prefixes):
 
 def cmdline(pid):
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as f:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
             return f.read()
-    except OSError:
+    except (OSError, ValueError):
         return b""
 
 
@@ -83,6 +90,10 @@ def word(s, fallback):
     return s if WORD.match(s) else fallback
 
 
+def digest(inp):
+    return hashlib.sha256(json.dumps(inp, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+
+
 def helper_log(req):
     t, a = str(req.get("transcript_path") or ""), str(req.get("agent_id") or "")
     if not t.endswith(".jsonl") or not ID.match(a):
@@ -91,7 +102,7 @@ def helper_log(req):
 
 
 def claude_pid(session):
-    """The pid of the Claude process that runs this session, from ~/.claude/sessions."""
+    """The pid of the live Claude process that runs this session, from ~/.claude/sessions; 0 if none."""
     try:
         names = os.listdir(SESSIONS)
     except OSError:
@@ -104,16 +115,16 @@ def claude_pid(session):
                 s = json.load(f)
         except (OSError, ValueError):
             continue
-        if s.get("sessionId") == session and isinstance(s.get("pid"), int):
+        if isinstance(s, dict) and s.get("sessionId") == session and isinstance(s.get("pid"), int) and cmdline(s["pid"]):
             return s["pid"]
     return 0
 
 
 def chunk(req):
     """A piece of a Bash command without quotes, to find it among the session's processes."""
-    if req.get("tool_name") != "Bash":
+    if req.get("tool_name") != "Bash" or not isinstance(req.get("tool_input"), dict):
         return ""
-    cmd = str((req.get("tool_input") or {}).get("command") or "")
+    cmd = str(req["tool_input"].get("command") or "")
     parts = sorted(PLAIN.findall(cmd), key=len, reverse=True)
     return parts[0].strip()[:200] if parts else ""
 
@@ -122,7 +133,7 @@ def runs(pid, piece):
     """A child of the session's Claude runs a command with this piece in it: allowed and running."""
     if not pid or not piece:
         return False
-    want = piece.encode()
+    want = piece.encode("utf-8", "replace")
     for p in os.listdir("/proc"):
         if not p.isdigit():
             continue
@@ -136,48 +147,65 @@ def runs(pid, piece):
     return False
 
 
-def find_use(log, tool, inp):
-    """The helper's call this request is about (the latest of that tool, with the same input when
-    there is one) and whether its result is there yet: (use id, has result)."""
+def scan(log):
+    """The tool calls in the last TAIL bytes of a helper's log: ({id: (name, input digest, row)},
+    ids with a result, rows with a result, rows of the assistant)."""
+    uses, results, result_rows, said = {}, set(), [], []
     try:
         with open(log, "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - TAIL))
             rows = f.read().decode("utf-8", "replace").split("\n")
     except OSError:
-        return "", False
-    use, last, results = "", "", set()
-    for row in rows:
+        return uses, results, result_rows, said
+    for i, row in enumerate(rows):
         try:
-            c = (json.loads(row).get("message") or {}).get("content")
+            d = json.loads(row)
+            c = (d.get("message") or {}).get("content")
         except (ValueError, AttributeError):
             continue
+        got = False
         for x in c if isinstance(c, list) else []:
             if not isinstance(x, dict):
                 continue
-            if x.get("type") == "tool_use" and x.get("name") == tool:
-                last = str(x.get("id") or "")
-                if x.get("input") == inp:
-                    use = last
+            if x.get("type") == "tool_use" and x.get("id"):
+                uses[str(x["id"])] = (str(x.get("name") or ""), digest(x.get("input")), i)
             elif x.get("type") == "tool_result":
                 results.add(str(x.get("tool_use_id") or ""))
-    use = use or last
-    return use, bool(use) and use in results
+                got = True
+        if got:
+            result_rows.append(i)
+        if d.get("type") == "assistant":
+            said.append(i)
+    return uses, results, result_rows, said
 
 
-def has_result(log, use):
-    if not use:
-        return False
-    try:
-        with open(log, "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - TAIL))
-            return f'"tool_use_id":"{use}"'.encode() in f.read().replace(b'": "', b'":"')
-    except OSError:
-        return False
+def pick(found, tool, want, taken):
+    """The call a request is about: the latest of that tool with the same input; else the only
+    call of that tool without a result. Never one another request has."""
+    uses, results = found[0], found[1]
+    free = [(row, u) for u, (name, _, row) in uses.items() if name == tool and u not in taken]
+    same = [x for x in free if uses[x[1]][1] == want]
+    if same:
+        return max(same)[1]
+    waiting = [x for x in free if x[1] not in results]
+    return waiting[0][1] if len(waiting) == 1 else ""
 
 
-def new_requests(state, prefixes):
+def finished(found, use):
+    """The call has its result, or the helper's turn went on after it (a result after it, then the
+    assistant again), or it is no longer in the tail."""
+    uses, results, result_rows, said = found
+    if use not in uses:
+        return True
+    if use in results:
+        return True
+    row = uses[use][2]
+    first = next((r for r in result_rows if r > row), None)
+    return first is not None and any(a > first for a in said)
+
+
+def new_requests(state, prefixes, taken):
     """Helper requests not seen before whose hook still runs: {id: entry}."""
     out = {}
     try:
@@ -185,9 +213,9 @@ def new_requests(state, prefixes):
     except OSError:
         return out
     for n in names:
-        if not n.endswith(".json") or n[:-5] in state:
-            continue
         rid = n[:-5]
+        if not n.endswith(".json") or rid in state:
+            continue
         parts = rid.rsplit(".", 2)
         if len(parts) != 3 or not TERMINAL.match(parts[0]) or not parts[1].isdigit() or not parts[2].isdigit():
             continue
@@ -196,28 +224,32 @@ def new_requests(state, prefixes):
         try:
             with open(os.path.join(REQ, n)) as f:
                 req = json.load(f)
-        except (OSError, ValueError):
+            if not isinstance(req, dict) or not req.get("agent_id"):
+                continue
+            session = str(req.get("session_id") or "")
+            if not ID.match(session) or is_held(session, prefixes):
+                continue
+            tool = str(req.get("tool_name") or "")
+            want = digest(req.get("tool_input"))
+            log = helper_log(req)
+            use = pick(scan(log), tool, want, taken) if log else ""
+            if use:
+                taken.add(use)
+            out[rid] = {
+                "terminal": parts[0],
+                "session": session,
+                "since": int(parts[1]),
+                "helper": word(req.get("agent_type") or req.get("agent_id"), "a helper"),
+                "tool": word(tool, "a tool"),
+                "tool_name": tool,
+                "want": want,
+                "log": log,
+                "use": use,
+                "pid": claude_pid(session),
+                "chunk": chunk(req),
+            }
+        except (OSError, ValueError, TypeError, AttributeError, UnicodeError):
             continue
-        if not isinstance(req, dict) or not req.get("agent_id"):
-            continue
-        session = str(req.get("session_id") or "")
-        if not ID.match(session) or is_held(session, prefixes):
-            continue
-        log = helper_log(req)
-        use, done = find_use(log, req.get("tool_name"), req.get("tool_input"))
-        if done:
-            continue
-        out[rid] = {
-            "terminal": parts[0],
-            "session": session,
-            "since": int(parts[1]),
-            "helper": word(req.get("agent_type") or req.get("agent_id"), "a helper"),
-            "tool": word(req.get("tool_name"), "a tool"),
-            "log": log,
-            "use": use,
-            "pid": claude_pid(session),
-            "chunk": chunk(req),
-        }
     return out
 
 
@@ -233,7 +265,7 @@ def session_name(session, terminal):
                     s = json.load(f)
             except (OSError, ValueError):
                 continue
-            if s.get("sessionId") == session and s.get("name"):
+            if isinstance(s, dict) and s.get("sessionId") == session and s.get("name"):
                 names.append(str(s["name"]))
     except OSError:
         pass
@@ -254,14 +286,14 @@ def session_name(session, terminal):
     return ""
 
 
-def note(e, waited):
-    """(sent, why). A timeout counts as sent: the note may be in the inbox, and one note is the rule."""
-    name = session_name(e["session"], e["terminal"])
-    if not name:
-        return False, "no session name leads to this terminal"
-    text = (f"Your helper {e['helper']} has waited {waited} minutes at a permission prompt for {e['tool']}. "
+def note_text(e, waited):
+    return (f"Your helper {e['helper']} has waited {waited} minutes at a permission prompt for {e['tool']}. "
             f"A person must answer it in terminal {e['terminal']}: do not answer it yourself. "
             f"If the helper's work is no longer needed, you may stop the helper.")
+
+
+def send(name, text):
+    """(sent, why). A timeout counts as sent: the note may be in the inbox, and one note is the rule."""
     try:
         r = subprocess.run([INBOX, name, "--text", text, "--from", "herdr-helm"], capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -279,19 +311,24 @@ def save(state):
     os.replace(tmp, STATE)
 
 
-def still_open(e, t):
+def status(e, t, taken):
+    """'done', 'running' (allowed, its command runs: hidden this run) or 'open'."""
     if t - e.get("since", t) > KEEP:
-        return False
-    if e.get("pid") and not cmdline(e["pid"]):
-        return False  # the session's Claude ended
-    if has_result(e.get("log") or "", e.get("use") or ""):
-        return False
+        return "done"
+    if not e.get("pid") or not cmdline(e["pid"]):
+        e["pid"] = claude_pid(e.get("session") or "")
+        if not e["pid"]:
+            return "done"  # the session's Claude ended
+    found = scan(e.get("log") or "")
     if not e.get("use"):
-        # The call wasn't in the log when first seen; look again.
-        use, done = find_use(e.get("log") or "", e.get("tool"), None)
-        if done:
-            return False
-    return not runs(e.get("pid") or 0, e.get("chunk") or "")
+        e["use"] = pick(found, e.get("tool_name"), e.get("want"), taken)
+        if e["use"]:
+            taken.add(e["use"])
+    if e.get("use") and finished(found, e["use"]):
+        return "done"
+    if runs(e["pid"], e.get("chunk") or ""):
+        return "running"
+    return "open"
 
 
 def public(rid, e, t):
@@ -310,28 +347,49 @@ def run(dry):
         try:
             with open(STATE) as f:
                 state = json.load(f)
+            if not isinstance(state, dict):
+                state = {}
         except (OSError, ValueError):
             state = {}
-        state.update(new_requests(state, prefixes))
+        taken = {e.get("use") for e in state.values() if isinstance(e, dict) and e.get("use")}
+        state.update(new_requests(state, prefixes, taken))
         out, errors, sent = [], [], []
         for rid, e in list(state.items()):
-            if is_held(str(e.get("session") or ""), prefixes) or not still_open(e, t):
-                del state[rid]
-                continue
-            waited = int(t - e["since"])
-            if waited >= WAIT and not e.get("noted") and e.get("tries", 0) < 3:
-                if dry:
-                    sent.append({"id": rid, "terminal": e["terminal"], "helper": e["helper"], "tool": e["tool"]})
-                else:
-                    # Saved as sent before sending: a run that is killed mid-send never sends twice.
-                    e["tries"] = e.get("tries", 0) + 1
-                    e["noted"] = t
-                    save(state)
-                    ok, why = note(e, waited // 60)
-                    if not ok:
-                        e["noted"] = 0
-                        errors.append(f"{e['terminal']}: note not sent ({e['tries']} of 3): {why}")
-            out.append(public(rid, e, t))
+            try:
+                if not isinstance(e, dict) or is_held(str(e.get("session") or ""), prefixes):
+                    del state[rid]
+                    continue
+                if e.get("done"):
+                    # Kept until its request file is gone, so a hook that runs on doesn't bring it back.
+                    if not os.path.exists(os.path.join(REQ, rid + ".json")):
+                        del state[rid]
+                    continue
+                st = status(e, t, taken)
+                if st == "done":
+                    e["done"] = True
+                    continue
+                if st == "running":
+                    continue
+                waited = int(t - e["since"])
+                if waited >= WAIT and not e.get("noted") and e.get("tries", 0) < 3:
+                    if dry:
+                        sent.append({"id": rid, "terminal": e["terminal"], "helper": e["helper"], "tool": e["tool"]})
+                    else:
+                        e["tries"] = e.get("tries", 0) + 1
+                        name = session_name(e["session"], e["terminal"])
+                        if not name:
+                            errors.append(f"{e['terminal']}: note not sent ({e['tries']} of 3): no session name leads to this terminal")
+                        else:
+                            # Saved as sent before sending: a run that is killed mid-send never sends twice.
+                            e["noted"] = t
+                            save(state)
+                            ok, why = send(name, note_text(e, waited // 60))
+                            if not ok:
+                                e["noted"] = 0
+                                errors.append(f"{e['terminal']}: note not sent ({e['tries']} of 3): {why}")
+                out.append(public(rid, e, t))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError) as x:
+                errors.append(f"{rid}: {type(x).__name__}")
         if not dry:
             save(state)
         print(json.dumps({"open": out, "errors": errors, **({"would_send": sent} if dry else {})}))
