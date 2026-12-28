@@ -55,9 +55,9 @@ INBOX = os.environ.get("HELPER_ASKS_INBOX") or "agent-inbox"
 WORD = re.compile(r"^[\w.:-]{1,80}$")
 ID = re.compile(r"^[\w-]{1,120}$")
 TERMINAL = re.compile(r"^t\w{1,20}$")
-# Claude's permission dialog, as the terminal shows it (for a helper's prompt too).
-ASKING = re.compile(r"^\s*Do you want to ", re.M)
-CHOICE = re.compile(r"^\s*(❯\s*)?1\.\s+Yes\b", re.M)
+# A dialog on the screen, where an Enter would pick the first choice: Claude's permission prompt
+# (also a foreground helper's), its question, or Codex's approval. The same pattern as agent-inbox.
+DIALOG = re.compile(r"^\s*(Do you want to |Would you like to )|^\s*(❯|›)\s*1\.\s", re.M)
 MISSES = 3
 
 
@@ -189,7 +189,7 @@ def screen(terminal, cache):
         elif g.returncode == 0:
             r = subprocess.run(["hc", "read", terminal], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:
-                got = "dialog" if ASKING.search(r.stdout) and CHOICE.search(r.stdout) else "clear"
+                got = "dialog" if DIALOG.search(r.stdout) else "clear"
     except (OSError, ValueError, subprocess.SubprocessError, AttributeError):
         got = None
     cache[terminal] = got

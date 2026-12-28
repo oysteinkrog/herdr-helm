@@ -144,8 +144,27 @@ def claude_session_in(terminal: dict) -> dict | None:
     return None
 
 
+HELD = os.path.join(os.path.expanduser("~"), ".config", "herdr-helm", "held-sessions")
+
+
+def held_sessions() -> list[str]:
+    """Session ids or prefixes under a data hold, one per line in ~/.config/herdr-helm/held-sessions.
+    Their logs are never opened. A list that exists but can't be read stops the run (fails closed)."""
+    try:
+        with open(HELD, encoding="utf-8") as fh:
+            return [x.strip() for x in fh if x.strip() and not x.startswith("#")]
+    except FileNotFoundError:
+        return []
+
+
+def is_held(session_id: str) -> bool:
+    return any(session_id.startswith(p) for p in held_sessions())
+
+
 def transcript_path(session_id: str) -> str:
     if not session_id or "/" in session_id or session_id.startswith("."):
+        return ""
+    if is_held(session_id):
         return ""
     matches = glob.glob(os.path.join(claude_config_dir(), "projects", "*", f"{session_id}.jsonl"))
     matches.sort(key=lambda p: os.path.getmtime(p), reverse=True)

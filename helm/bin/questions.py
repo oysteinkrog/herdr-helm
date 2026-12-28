@@ -307,6 +307,11 @@ def detail(path: str, pid: str) -> dict:
 
 
 def main(argv: list[str]) -> int:
+    # A log named directly: never one of a session under a data hold (artifacts.py's list).
+    if len(argv) >= 2 and argv[0] in ("--detail", "--transcript"):
+        if _artifacts().is_held(os.path.basename(argv[1])):
+            json.dump({"error": "held session"}, sys.stdout)
+            return 3
     if len(argv) >= 3 and argv[0] == "--detail":
         json.dump(detail(argv[1], argv[2]), sys.stdout)
         return 0
