@@ -11,8 +11,10 @@ import { prefs, setPref, write, KEYS } from "../lib/store.js";
 
 export const REFRESH_MS = 4000;      // the agents the panel shows
 export const ALL_REFRESH_MS = 20000; // every agent, for the unread count
-const SEEN_KEEP = 600;               // read marks kept, newest first
-const SINCE_KEEP = 400;              // sessions whose first scan time is kept
+const SEEN_KEEP = 3000;              // read marks kept, newest first
+// How far back an answer can be unread, in days: the person picks one in the panel.
+export const UNREAD_DAYS = [1, 3, 7, 14, 30];
+export const DEFAULT_UNREAD_DAYS = 3;
 
 // The words the person wrote, without pasted material, code, links or chat wrappers.
 export function ownWords(text) {
@@ -55,8 +57,16 @@ export const shown = (text) => String(text ?? "")
   .replace(/<pasted_content[^>]*>\s*/g, "[pasted] ").replace(/<\/pasted_content>/g, " [/pasted]").trim();
 
 // ---- read and unread --------------------------------------------------------------------------
-// An answer is unread when it came after the panel first saw its session, it is newer than the
-// last time the person opened that message, and its agent was not the focused one when it came.
+// An answer is unread when it came in the last few days (the person's setting, also for answers
+// from before the panel existed), it is newer than the last time the person opened or marked that
+// message, and its agent was not the focused one when it came.
+
+export function unreadDays() {
+  const d = prefs().questionsUnreadDays;
+  return UNREAD_DAYS.includes(d) ? d : DEFAULT_UNREAD_DAYS;
+}
+// Answers at or before this time (seconds) count as read.
+export const unreadCutoff = (nowSec = Math.floor(Date.now() / 1000), days = unreadDays()) => nowSec - days * 86400;
 
 export const seenKey = (session, id) => `${session}:${id}`;
 
@@ -76,9 +86,9 @@ export function factsOf(p) {
   return f;
 }
 
-export function isUnread(p, session, seen, since, floor = 0) {
+export function isUnread(p, session, seen, cutoff, floor = 0) {
   if (!p.answer_ts || p.state === "working") return false;
-  if (since == null || p.answer_ts <= since || p.answer_ts <= floor) return false;
+  if (p.answer_ts <= cutoff || p.answer_ts <= floor) return false;
   return (seen[seenKey(session, p.id)] ?? 0) < p.answer_ts;
 }
 
@@ -92,22 +102,11 @@ export function markSeen(seen, session, list, floor = 0) {
   return { seen: Object.fromEntries(keys.slice(0, SEEN_KEEP).map((k) => [k, next[k]])), floor: Math.max(floor, 0, ...dropped) };
 }
 
-export const readMarks = () => ({ seen: prefs().questionsSeen ?? {}, since: prefs().questionsSince ?? {}, floor: prefs().questionsSeenFloor ?? 0 });
+export const readMarks = () => ({ seen: prefs().questionsSeen ?? {}, cutoff: unreadCutoff(), floor: prefs().questionsSeenFloor ?? 0 });
 
 function saveSeen(r) {
   setPref("questionsSeen", r.seen);
   if (r.floor !== (prefs().questionsSeenFloor ?? 0)) setPref("questionsSeenFloor", r.floor);
-}
-
-// Remember when each session was first scanned: older answers count as read.
-export function noteSessions(entries, nowSec) {
-  const since = prefs().questionsSince ?? {};
-  let changed = false;
-  const next = { ...since };
-  for (const e of entries) if (e.session && next[e.session] == null) { next[e.session] = nowSec; changed = true; }
-  if (!changed) return;
-  const keys = Object.keys(next).sort((a, b) => next[b] - next[a]);
-  setPref("questionsSince", Object.fromEntries(keys.slice(0, SINCE_KEEP).map((k) => [k, next[k]])));
 }
 
 // Answers that come while their agent is focused are read as they come. Only those: a backlog
@@ -120,14 +119,28 @@ export function markFocused(byAddress, nowSec = Math.floor(Date.now() / 1000)) {
   if (address !== focus.address) { focus.address = address; focus.at = nowSec; return; }
   const e = address && byAddress[address];
   if (!e?.session || !e.prompts?.length) return;
-  const { seen, since, floor } = readMarks();
-  const fresh = e.prompts.filter((p) => p.answer_ts >= focus.at && isUnread(p, e.session, seen, since[e.session], floor));
+  const { seen, cutoff, floor } = readMarks();
+  const fresh = e.prompts.filter((p) => p.answer_ts >= focus.at && isUnread(p, e.session, seen, cutoff, floor));
   if (fresh.length) saveSeen(markSeen(seen, e.session, fresh, floor));
 }
 
 export function markRead(session, p) {
   const { seen, floor } = readMarks();
   if ((seen[seenKey(session, p.id)] ?? 0) < (p.answer_ts ?? 0)) saveSeen(markSeen(seen, session, [p], floor));
+}
+
+// Mark these rows read ({ entry, p } as rows() gives them): one save for all of them.
+export function markAllRead(list) {
+  let { seen, floor } = readMarks();
+  const bySession = new Map();
+  for (const r of list) {
+    if (!r.entry?.session || !r.p?.answer_ts) continue;
+    if (!bySession.has(r.entry.session)) bySession.set(r.entry.session, []);
+    bySession.get(r.entry.session).push(r.p);
+  }
+  if (!bySession.size) return;
+  for (const [session, ps] of bySession) ({ seen, floor } = markSeen(seen, session, ps, floor));
+  saveSeen({ seen, floor });
 }
 
 // ---- agents and scans -------------------------------------------------------------------------
@@ -179,7 +192,7 @@ export async function detail(address, transcript, id) {
 
 // Rows for the list, newest first: { agent, entry, p, unread, question }.
 export function rows(agentList, byAddress, { questionsOnly, query }) {
-  const { seen, since, floor } = readMarks();
+  const { seen, cutoff, floor } = readMarks();
   const q = (query ?? "").trim().toLowerCase();
   const out = [];
   for (const agent of agentList) {
@@ -188,7 +201,7 @@ export function rows(agentList, byAddress, { questionsOnly, query }) {
       const f = factsOf(p);
       if (questionsOnly && !f.question) continue;
       if (q && !(`${p.text}\n${p.answer}`.toLowerCase().includes(q))) continue;
-      out.push({ agent, entry, p, question: f.question, title: f.title, unread: isUnread(p, entry.session, seen, since[entry.session], floor) });
+      out.push({ agent, entry, p, question: f.question, title: f.title, unread: isUnread(p, entry.session, seen, cutoff, floor) });
     }
   }
   out.sort((a, b) => b.p.ts - a.p.ts);
@@ -197,11 +210,11 @@ export function rows(agentList, byAddress, { questionsOnly, query }) {
 
 // Unread answers to questions across the given scans: { total, byAddress }.
 export function unreadCounts(byAddress) {
-  const { seen, since, floor } = readMarks();
+  const { seen, cutoff, floor } = readMarks();
   const out = { total: 0, byAddress: {} };
   for (const [address, e] of Object.entries(byAddress)) {
     let n = 0;
-    for (const p of e?.prompts ?? []) if (isUnread(p, e.session, seen, since[e.session], floor) && factsOf(p).question) n++;
+    for (const p of e?.prompts ?? []) if (isUnread(p, e.session, seen, cutoff, floor) && factsOf(p).question) n++;
     if (n) { out.byAddress[address] = n; out.total += n; }
   }
   return out;
@@ -228,7 +241,6 @@ export class QuestionsEngine {
         // A machine that failed this time keeps its last results, so the badge doesn't drop.
         const keep = new Set(list);
         this.last = Object.fromEntries(Object.entries({ ...(this.last ?? {}), ...byAddress }).filter(([a]) => keep.has(a)));
-        noteSessions(Object.values(byAddress), Math.floor(Date.now() / 1000));
         markFocused(this.last);
         write(KEYS.questions, unreadCounts(this.last));
       } catch { /* the next tick tries again */ } finally { this.busy = false; }

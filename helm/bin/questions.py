@@ -26,7 +26,7 @@ import os
 import sys
 from datetime import datetime
 
-PARSER_VERSION = 3
+PARSER_VERSION = 5
 HEAD = 1200          # characters of a question kept in the list
 ANSWER_HEAD = 400    # characters of an answer kept in the list
 KEEP = 300           # newest messages per session in the list
@@ -39,6 +39,10 @@ INJECTED_PREFIXES = (
     "<hc from=\"t", "<hc from=\"home/", "<hc from=\"office/", "<task-notification", "<system-reminder",
     "<cross-session-message", "<command-name>", "<command-message>", "<local-command", "<bash-input>",
     "<bash-stdout>", "session-reaper check", "Caveat: The messages below",
+    # agent-inbox's notice, typed into the terminal by hc-type for another agent's message.
+    "New inbox item for ",
+    # helm's helper-asks note ("<hc>t1pn is blocked ..."), and a SendMessage from another session.
+    "<hc>", "Another Claude session sent a message",
 )
 
 
@@ -153,7 +157,16 @@ def own_text(text: str) -> str:
 
 
 def new_state() -> dict:
-    return {"offset": 0, "prompts": [], "open": None, "segment": None, "ids": []}
+    # turn: the indexes of the person's messages in the running turn. A message typed while the
+    # agent works joins that turn, and the turn's text answers each of them.
+    return {"offset": 0, "prompts": [], "open": None, "segment": None, "ids": [], "turn": []}
+
+
+def turn_of(state: dict, p: dict | None) -> list[dict]:
+    """The open message and the earlier messages of its turn (typed while the agent worked)."""
+    prompts = state["prompts"]
+    out = [prompts[i] for i in state.get("turn", []) if 0 <= i < len(prompts) and prompts[i] is not p]
+    return out + ([p] if p else [])
 
 
 def feed(state: dict, line: bytes, offset: int) -> None:
@@ -175,10 +188,11 @@ def feed(state: dict, line: bytes, offset: int) -> None:
             state["segment"] = "ignore"
             return
         if c == "stop":
-            if p:
-                p["closed"] = True
-                p["busy"] = False
+            for q in turn_of(state, p):
+                q["closed"] = True
+                q["busy"] = False
             state["open"] = None
+            state["turn"] = []
             state["segment"] = None
             return
         if c == "human":
@@ -186,17 +200,25 @@ def feed(state: dict, line: bytes, offset: int) -> None:
             if uid and uid in state["ids"]:
                 return  # a resumed session repeats old entries
             text = strip_person_tags(entry_text(d))
-            if p:
-                p["closed"] = True
-                p["busy"] = False
+            joins = d.get("type") == "attachment" and p is not None and p["busy"] and not p["closed"] and state["segment"] == "main"
+            if not joins:
+                for q in turn_of(state, p):
+                    q["closed"] = True
+                    q["busy"] = False
             prompts.append({
                 "id": uid, "ts": parse_ts(d.get("timestamp")), "text": text[:HEAD], "own": own_text(text)[:HEAD],
                 "len": len(text), "off": offset, "answer": None, "updates": [], "busy": True, "closed": False,
             })
             state["ids"].append(uid)
             state["open"] = len(prompts) - 1
+            state["turn"] = [i for i in state.get("turn", []) if i < len(prompts) - 1] + [len(prompts) - 1] if joins else [len(prompts) - 1]
             state["segment"] = "main"
         elif p:
+            for q in turn_of(state, p):
+                if q is not p:
+                    q["closed"] = True
+                    q["busy"] = False
+            state["turn"] = [state["open"]]
             state["segment"] = "update"
             p["updates"].append(None)
             p["busy"] = True
@@ -205,13 +227,15 @@ def feed(state: dict, line: bytes, offset: int) -> None:
         return
     msg = d.get("message") or {}
     if d.get("isApiErrorMessage") or msg.get("stop_reason") in ("end_turn", "stop_sequence", "max_tokens", "refusal"):
-        p["busy"] = False
+        for q in turn_of(state, p):
+            q["busy"] = False
     text = content_text(msg.get("content")).strip()
     if not text or not HC_TAG.sub("", text).strip() or d.get("isApiErrorMessage") or state["segment"] == "ignore":
         return
     piece = {"ts": parse_ts(d.get("timestamp")), "head": text[:ANSWER_HEAD], "len": len(text), "off": offset}
     if state["segment"] == "main":
-        p["answer"] = piece
+        for q in turn_of(state, p):
+            q["answer"] = piece
     elif state["segment"] == "update" and p["updates"]:
         p["updates"][-1] = piece
 
@@ -239,6 +263,7 @@ def parse_incremental(path: str, state: dict | None) -> dict:
         state["ids"] = state["ids"][-KEEP * 4:]
         if state["open"] is not None:
             state["open"] = max(0, state["open"] - drop)
+        state["turn"] = [i - drop for i in state.get("turn", []) if i - drop >= 0]
     return state
 
 

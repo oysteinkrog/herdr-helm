@@ -1,14 +1,15 @@
 // The My questions panel: what the person asked their Claude Code agents, each with the agent's
 // answer, for the selected agent, the shown space or every space. A row opens the question and
 // its answers here in the panel, so nothing has to be found in a terminal's long history.
-// Answers that came while the person was elsewhere are unread until opened.
+// Answers from the last few days (the person picks 1 to 30) that came while the person was
+// elsewhere are unread until opened or marked read with the row's Read button or Mark all read.
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { theme, run, checking } from "herdr";
 import { icon, hoverBg, spinner } from "../lib/ui.js";
 import { prefs, setPref } from "../lib/store.js";
 import { ago } from "../engines/artifacts.js";
-import { REFRESH_MS, scopeAgents, scan, detail, rows, title, shown, markRead, noteSessions, markFocused } from "../engines/questions.js";
+import { REFRESH_MS, UNREAD_DAYS, scopeAgents, scan, detail, rows, title, shown, markRead, markAllRead, markFocused, unreadDays } from "../engines/questions.js";
 
 const SCOPES = [["agent", "Agent"], ["space", "Space"], ["all", "All"]];
 
@@ -41,6 +42,7 @@ export class Questions {
     else if (c === "questions-scope") this.setScope(SCOPES[(SCOPES.findIndex(([s]) => s === this.scope) + 1) % SCOPES.length][0], cx);
     else if (c === "questions-all") { setPref("questionsAll", !this.everything); cx.notify(); }
     else if (c === "questions-search") this.input.focus();
+    else if (c === "questions-read-all") { markAllRead(this.shownRows ?? []); cx.notify(); }
   }
 
   setScope(scope, cx) { setPref("questionsScope", scope); this.refresh(cx, true); }
@@ -59,7 +61,6 @@ export class Questions {
         const keep = new Set(list);
         this.byAddress = Object.fromEntries(Object.entries({ ...this.byAddress, ...r.byAddress }).filter(([a]) => keep.has(a)));
         this.error = r.errors.length ? r.errors.join("; ") : null;
-        noteSessions(Object.values(r.byAddress), Math.floor(Date.now() / 1000));
         markFocused(this.byAddress);
         this.followOpen(cx);
       } catch (e) {
@@ -114,6 +115,9 @@ export class Questions {
         .child(div().w(12).flex_none().flex().justify_center().child(mark))
         .child(div().flex_1().min_w(0).truncate().text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold()).child(r.title || title(p.text) || "(empty)"))
         .when(p.updates > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${p.updates}`)))
+        .when(r.unread, (e) => e.child(div().id(`q-read-${r.agent.address}-${p.id}`).flex_none().px(6).py(1).rounded(5).text_size(10.5).text_color(t.muted)
+          .border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); markRead(r.entry.session, p); cx.notify(); }).child("Read")))
         .child(div().flex_none().w(30).text_right().text_size(11).text_color(t.dim).child(ago(p.ts))))
       .child(h_flex().pl(20).gap(6).items_center()
         .when(showAgent, (e) => e.child(div().flex_none().max_w(110).truncate().text_size(11).text_color(t.dim).child(this.agentName(r.agent, r.entry))))
@@ -163,7 +167,10 @@ export class Questions {
     const key = `${this.scope}|${agentList.map((a) => `${a.address}:${a.status}`).join(",")}`;
     if (key !== this.lastKey) { this.lastKey = key; this.refresh(cx, true); }
     const list = rows(agentList, this.byAddress, { questionsOnly: !this.everything, query: this.query });
-    const unread = list.filter((r) => r.unread).length;
+    const unreadRows = list.filter((r) => r.unread);
+    const unread = unreadRows.length;
+    this.shownRows = unreadRows;
+    const days = unreadDays();
     const showAgent = this.scope !== "agent";
 
     const toggle = (id, label, on, action) => div().id(id).px(7).py(2).rounded(4).cursor_pointer().text_size(10.5)
@@ -190,6 +197,17 @@ export class Questions {
         .child(svg(icon("search")).size(13).flex_none().text_color(t.dim))
         .child(Input.new(this.input).flex_1().h_full().text_size(12.5).text_color(t.foreground)));
 
+    // Unread: how many, how far back an answer can be unread, and Mark all read for the rows shown.
+    const pill = (id, label, onClick) => div().id(id).px(7).py(2).rounded(5).cursor_pointer().text_size(11).text_color(t.muted)
+      .border_1().border_color(t.border).hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
+      .on_click((_e, cx) => { onClick(); cx.notify(); }).child(label);
+    const readBar = h_flex().flex_none().px(10).pb(4).gap(6).items_center().text_size(11).text_color(t.dim)
+      .child(div().child(unread ? `${unread} unread` : "All read"))
+      .child(div().child("· from the last"))
+      .child(pill("q-days", `${days} ${days === 1 ? "day" : "days"}`, () => setPref("questionsUnreadDays", UNREAD_DAYS[(UNREAD_DAYS.indexOf(days) + 1) % UNREAD_DAYS.length])))
+      .child(div().flex_1())
+      .when(unread > 0, (e) => e.child(pill("q-read-all", "Mark all read", () => markAllRead(unreadRows))));
+
     const empty = !agentList.length ? "No Claude Code agent here yet."
       : !list.length ? (this.query ? "Nothing matches." : this.everything ? "No messages yet." : "No questions yet. Switch to All to see every message you sent.") : null;
     const body = v_flex().id("q-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.list).p(6).gap(1)
@@ -199,6 +217,6 @@ export class Questions {
 
     return v_flex().id("questions").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(header)
-      .child(this.open ? this.reading(t) : v_flex().flex_1().min_h(0).child(searchBar).child(body));
+      .child(this.open ? this.reading(t) : v_flex().flex_1().min_h(0).child(searchBar).child(readBar).child(body));
   }
 }

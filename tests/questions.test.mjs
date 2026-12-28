@@ -6,7 +6,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { resetHerdr } from "./herdr-stub.mjs";
-import { isQuestion, title, ownWords, shown, isUnread, markSeen, seenKey, unreadCounts, scan } from "../helm/engines/questions.js";
+import { isQuestion, title, ownWords, shown, isUnread, markSeen, seenKey, unreadCounts, scan, markAllRead, unreadDays, unreadCutoff } from "../helm/engines/questions.js";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "helm", "bin", "questions.py");
 
@@ -37,32 +37,53 @@ test("titles: the question sentence of a long message, cut to fit", () => {
   assert.equal(shown('<pasted_content id="p">log</pasted_content>'), "[pasted] log [/pasted]");
 });
 
-test("unread: only answers after the session was first seen, newer than the last read mark", () => {
+test("unread: only answers after the look-back cutoff, newer than the last read mark", () => {
   const p = { id: "u1", answer_ts: 100, state: "answered" };
   assert.equal(isUnread(p, "s", {}, 50), true);
-  assert.equal(isUnread(p, "s", {}, 100), false, "older than the first scan counts as read");
-  assert.equal(isUnread(p, "s", {}, null), false, "a session never scanned has nothing unread");
+  assert.equal(isUnread(p, "s", {}, 100), false, "at or before the cutoff counts as read");
   assert.equal(isUnread(p, "s", { [seenKey("s", "u1")]: 100 }, 50), false);
   assert.equal(isUnread({ ...p, answer_ts: 120 }, "s", { [seenKey("s", "u1")]: 100 }, 50), true, "a later update makes it unread again");
   assert.equal(isUnread({ ...p, state: "working" }, "s", {}, 50), false);
   assert.deepEqual(markSeen({}, "s", [p, { id: "u2", answer_ts: 0 }]), { seen: { "s:u1": 100 }, floor: 0 });
   // Past the cap, the newest dropped mark becomes the floor, and answers at or before it stay read.
-  const many = Array.from({ length: 601 }, (_, i) => ({ id: `m${i}`, answer_ts: 1000 + i }));
+  const many = Array.from({ length: 3001 }, (_, i) => ({ id: `m${i}`, answer_ts: 1000 + i }));
   const r = markSeen({}, "s", many);
-  assert.equal(Object.keys(r.seen).length, 600);
+  assert.equal(Object.keys(r.seen).length, 3000);
   assert.equal(r.floor, 1000);
   assert.equal(isUnread({ id: "m0", answer_ts: 1000, state: "answered" }, "s", r.seen, 50, r.floor), false);
 });
 
 test("unread counts: questions only, by address, from the read marks in helm.prefs", () => {
   resetHerdr({});
-  globalThis.__herdr.store.set("helm.prefs", { questionsSince: { s1: 10 }, questionsSeen: { "s1:b": 60 } });
+  const now = Math.floor(Date.now() / 1000);
+  globalThis.__herdr.store.set("helm.prefs", { questionsSeen: { "s1:b": now - 60 } });
   const byAddress = { t1: { session: "s1", prompts: [
-    { id: "a", text: "why is it slow?", answer_ts: 50, state: "answered" },
-    { id: "b", text: "how about now?", answer_ts: 60, state: "answered" },
-    { id: "c", text: "do it", answer_ts: 70, state: "answered" },
+    { id: "a", text: "why is it slow?", answer_ts: now - 50, state: "answered" },
+    { id: "b", text: "how about now?", answer_ts: now - 60, state: "answered" },
+    { id: "c", text: "do it", answer_ts: now - 70, state: "answered" },
+    { id: "d", text: "why so old?", answer_ts: now - 4 * 86400, state: "answered" },
   ] } };
-  assert.deepEqual(unreadCounts(byAddress), { total: 1, byAddress: { t1: 1 } });
+  assert.deepEqual(unreadCounts(byAddress), { total: 1, byAddress: { t1: 1 } }, "3 days back by default: d is too old");
+  // Retroactive and set by the person: 7 days back makes the 4-day-old answer unread.
+  globalThis.__herdr.store.set("helm.prefs", { questionsSeen: { "s1:b": now - 60 }, questionsUnreadDays: 7 });
+  assert.equal(unreadDays(), 7);
+  assert.deepEqual(unreadCounts(byAddress), { total: 2, byAddress: { t1: 2 } });
+  globalThis.__herdr.store.set("helm.prefs", { questionsUnreadDays: 5 });
+  assert.equal(unreadDays(), 3, "a value not on the list falls back to 3");
+  assert.equal(unreadCutoff(1000, 1), 1000 - 86400);
+});
+
+test("mark all read: every given row, across sessions, in one save", () => {
+  resetHerdr({});
+  const now = Math.floor(Date.now() / 1000);
+  globalThis.__herdr.store.set("helm.prefs", {});
+  const e1 = { session: "s1", prompts: [{ id: "a", text: "why?", answer_ts: now - 10, state: "answered" }] };
+  const e2 = { session: "s2", prompts: [{ id: "b", text: "how?", answer_ts: now - 20, state: "answered" }, { id: "c", text: "who?", answer_ts: now - 30, state: "answered" }] };
+  assert.equal(unreadCounts({ t1: e1, t2: e2 }).total, 3);
+  markAllRead([{ entry: e1, p: e1.prompts[0] }, { entry: e2, p: e2.prompts[0] }]);
+  assert.deepEqual(unreadCounts({ t1: e1, t2: e2 }), { total: 1, byAddress: { t2: 1 } });
+  markAllRead([]);
+  assert.equal(unreadCounts({ t1: e1, t2: e2 }).total, 1);
 });
 
 test("scan: each machine's agents on that machine, through questions.py", async () => {
@@ -159,6 +180,7 @@ test("questions.py: mid-turn messages, reactions, interrupts, slash commands, lo
     const env = { ...process.env, HOME: emptyHeld(dir), XDG_CACHE_HOME: join(dir, "cache") };
     const ps = JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--transcript", t], { env }).toString()).prompts;
     assert.deepEqual(ps.map((p) => [p.id, p.state]), [["q1", "answered"], ["q2", "answered"], ["q3", "answered"], ["q4", "answered"]]);
+    assert.equal(ps[0].answer, "Linking is slow, and the cache is off.", "a message typed mid-turn does not cut off the first one: the turn answers both");
     assert.equal(ps[1].answer, "Linking is slow, and the cache is off.", "the rest of the turn answers the mid-turn question");
     assert.equal(ps[1].updates, 0, "a queued task notice is not the person's");
     assert.equal(ps[1].answer, "Linking is slow, and the cache is off.", "a reaction's no-reply does not replace the answer");
@@ -166,5 +188,34 @@ test("questions.py: mid-turn messages, reactions, interrupts, slash commands, lo
     assert.ok(isQuestion(ps[3].own), "the question after a long paste is found in the person's own words");
     assert.equal(ps[3].answer, "A missing file.", "a slash command's output is not a later update");
     assert.equal(ps[3].updates, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("questions.py: notices typed by programs are not the person's; mid-turn messages before any text", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-q-"));
+  try {
+    const t = join(dir, "s.jsonl");
+    writeFileSync(t, lines(
+      human("i1", "New inbox item for x from manager-security (m@h) : please look", "2026-12-28T10:00:00Z"),
+      said("a1", "Looked.", "2026-12-28T10:00:01Z", true),
+      human("h1", "<hc>t1pn is blocked (permission). See: hc read t1pn</hc>", "2026-12-28T10:01:00Z"),
+      said("a2", "Noted.", "2026-12-28T10:01:01Z", true),
+      human("s1", "Another Claude session sent a message:\nhello", "2026-12-28T10:02:00Z"),
+      said("a3", "Replied.", "2026-12-28T10:02:01Z", true),
+      human("q1", "add a read button", "2026-12-28T10:10:00Z"),
+      tool("t1", "2026-12-28T10:10:01Z"), result("r1", "2026-12-28T10:10:02Z"),
+      queued("q2", "also it does not work here", "2026-12-28T10:10:03Z"),
+      queued("q3", "and make it configurable", "2026-12-28T10:10:04Z"),
+      said("a4", "Done: Read button and a look-back setting.", "2026-12-28T10:12:00Z", true),
+      human("q4", "thanks, why was it broken?", "2026-12-28T10:13:00Z"),
+    ));
+    const env = { ...process.env, HOME: emptyHeld(dir), XDG_CACHE_HOME: join(dir, "cache") };
+    const ps = JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--transcript", t], { env }).toString()).prompts;
+    assert.deepEqual(ps.map((p) => [p.id, p.state, p.answer]), [
+      ["q1", "answered", "Done: Read button and a look-back setting."],
+      ["q2", "answered", "Done: Read button and a look-back setting."],
+      ["q3", "answered", "Done: Read button and a look-back setting."],
+      ["q4", "working", ""],
+    ]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
