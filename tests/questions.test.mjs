@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -86,6 +86,13 @@ const notice = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, origin: { kin
 const ping = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, origin: { kind: "human" }, message: { role: "user", content: '<hc from="t8f agent">New inbox item</hc>' } });
 const meta = (uuid, ts) => ({ type: "user", uuid, timestamp: ts, isMeta: true, message: { role: "user", content: "<system-reminder>x</system-reminder>" } });
 const lines = (...entries) => entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
+// A home with a held-sessions list that holds nothing: the scanners don't run without one.
+const emptyHeld = (dir) => {
+  const home = join(dir, "home");
+  mkdirSync(join(home, ".config", "herdr-helm"), { recursive: true });
+  writeFileSync(join(home, ".config", "herdr-helm", "held-sessions"), "# none\n");
+  return home;
+};
 
 test("questions.py: the person's messages, each with the turn's last text and later updates", () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-q-"));
@@ -102,7 +109,7 @@ test("questions.py: the person's messages, each with the turn's last text and la
       human("q3", '<hc from="person" at="x">and the tests?</hc>', "2026-12-28T10:11:00Z"),
       said("a5", "Running them", "2026-12-28T10:11:01Z"),
     ));
-    const env = { ...process.env, XDG_CACHE_HOME: join(dir, "cache") };
+    const env = { ...process.env, HOME: emptyHeld(dir), XDG_CACHE_HOME: join(dir, "cache") };
     const run = (...args) => JSON.parse(execFileSync("python3", ["-I", SCRIPT, ...args], { env }).toString());
     let ps = run("--transcript", t).prompts;
     assert.deepEqual(ps.map((p) => [p.id, p.text, p.state, p.updates]), [
@@ -149,7 +156,7 @@ test("questions.py: mid-turn messages, reactions, interrupts, slash commands, lo
       human("c1", "<command-name>/compact</command-name>", "2026-12-28T10:04:00Z"),        // a slash command
       said("a6", "Compacted.", "2026-12-28T10:04:01Z", true),
     ));
-    const env = { ...process.env, XDG_CACHE_HOME: join(dir, "cache") };
+    const env = { ...process.env, HOME: emptyHeld(dir), XDG_CACHE_HOME: join(dir, "cache") };
     const ps = JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--transcript", t], { env }).toString()).prompts;
     assert.deepEqual(ps.map((p) => [p.id, p.state]), [["q1", "answered"], ["q2", "answered"], ["q3", "answered"], ["q4", "answered"]]);
     assert.equal(ps[1].answer, "Linking is slow, and the cache is off.", "the rest of the turn answers the mid-turn question");

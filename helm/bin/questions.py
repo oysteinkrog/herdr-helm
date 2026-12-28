@@ -307,6 +307,7 @@ def detail(path: str, pid: str) -> dict:
 
 
 def main(argv: list[str]) -> int:
+    _artifacts().held_sessions()  # no list, no run
     # A log named directly: never one of a session under a data hold (artifacts.py's list).
     if len(argv) >= 2 and argv[0] in ("--detail", "--transcript"):
         if _artifacts().is_held(os.path.basename(argv[1])):

@@ -149,12 +149,14 @@ HELD = os.path.join(os.path.expanduser("~"), ".config", "herdr-helm", "held-sess
 
 def held_sessions() -> list[str]:
     """Session ids or prefixes under a data hold, one per line in ~/.config/herdr-helm/held-sessions.
-    Their logs are never opened. A list that exists but can't be read stops the run (fails closed)."""
+    Their logs are never opened and their cache files never read, written or removed. The list
+    must exist (it may hold only comments): a missing or unreadable list stops the run, so no
+    log is read (manager-security, 2026-12-28)."""
     try:
         with open(HELD, encoding="utf-8") as fh:
             return [x.strip() for x in fh if x.strip() and not x.startswith("#")]
-    except FileNotFoundError:
-        return []
+    except OSError:
+        sys.exit(f"{os.path.basename(sys.argv[0])}: {HELD} is missing or can't be read; no session log is read")
 
 
 def is_held(session_id: str) -> bool:
@@ -459,6 +461,7 @@ def short_path(path: str, cwd: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    held_sessions()  # no list, no run
     wanted: list[str] = []
     for i, arg in enumerate(argv):
         if arg == "--terminals" and i + 1 < len(argv):

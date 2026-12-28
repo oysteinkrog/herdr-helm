@@ -23,7 +23,7 @@ never brings it back. It answers nothing and changes no request. Its own state i
 ~/.local/state/herdr-helm/helper-asks.json (mode 600; ids, names and a hash of the tool's input).
 Sessions listed in ~/.config/herdr-helm/held-sessions (one session id or prefix per line) are left
 out: their requests are dropped as soon as their session id is known, and their logs are never
-opened. When that file exists but can't be read, the run stops.
+opened. When that file is missing or can't be read, the run stops.
 
 Not seen: a prompt whose hook ended before the first run after it (30 s). A result row past the last
 4 MB of the log closes the request.
@@ -69,8 +69,8 @@ def held():
     try:
         with open(HELD) as f:
             return [x.strip() for x in f if x.strip() and not x.startswith("#")]
-    except FileNotFoundError:
-        return []
+    except OSError:
+        sys.exit(f"helper-asks: {HELD} is missing or can't be read; no session log is read")
 
 
 def is_held(session, prefixes):
