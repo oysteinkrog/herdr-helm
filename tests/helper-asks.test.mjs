@@ -9,6 +9,9 @@ import { resetHerdr } from "./herdr-stub.mjs";
 import { byAddress, tooltip, machines, SHOW_AFTER } from "../helm/engines/helper-asks.js";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "helm", "bin", "helper-asks.py");
+// Claude's permission dialog on the main terminal's screen, and a screen without one.
+const DIALOG = "● Task(build)\n Bash command\n   make all\n Do you want to proceed?\n ❯ 1. Yes\n   2. No, and tell Claude what to do differently (esc)\n";
+const WORKING = "● Task(build)\n  ⎿  Running…\n────\n❯ \n────\n";
 
 test("helper asks: the window marks only those that waited, per full address, longest first", () => {
   resetHerdr();
@@ -37,7 +40,11 @@ function world() {
   const sent = join(dir, "sent.log");
   writeFileSync(join(bin, "agent-inbox"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${sent}"\necho "agent-inbox: left for $1"\n`);
   writeFileSync(join(bin, "agent-terminal"), '#!/bin/sh\n[ "$1" = my-session ] && echo t7 || exit 1\n');
-  writeFileSync(join(bin, "hc"), '#!/bin/sh\necho \'{"where":"other space / tab"}\'\n');
+  // hc get: the terminal's status (file "status"); hc read: its screen (file "screen").
+  const screenFile = join(dir, "screen"), statusFile = join(dir, "status");
+  writeFileSync(statusFile, "working");
+  writeFileSync(screenFile, DIALOG);
+  writeFileSync(join(bin, "hc"), `#!/bin/sh\ncase "$1" in\n get) printf '{"where":"other space / tab","status":{"state":"%s"}}\\n' "$(cat "${statusFile}")";;\n read) cat "${screenFile}";;\n *) exit 1;;\nesac\n`);
   for (const f of ["agent-inbox", "agent-terminal", "hc"]) chmodSync(join(bin, f), 0o755);
   writeFileSync(join(home, ".claude", "sessions", "1.json"), JSON.stringify({ sessionId: "s1", name: "my-session", pid: process.pid }));
   writeFileSync(join(home, ".config", "herdr-helm", "held-sessions"), "s2held\n");
@@ -46,6 +53,8 @@ function world() {
   const row = (helper, o) => appendFileSync(log(helper), JSON.stringify(o) + "\n");
   const w = {
     dir, kids, req, T0,
+    screen: (text) => writeFileSync(screenFile, text),
+    status: (s) => writeFileSync(statusFile, s),
     use: (helper, id, cmd) => row(helper, { type: "assistant", message: { content: [{ type: "tool_use", id, name: "Bash", input: { command: cmd } }] } }),
     result: (helper, id) => row(helper, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content: "ok" }] } }),
     hook: () => { const p = spawn("sh", ["-c", "sleep 120; true", "ask-hook"], { stdio: "ignore" }); kids.push(p); return p; },
@@ -110,25 +119,30 @@ test("helper-asks.py: one note after the wait, names only; answered stays answer
   } finally { w.end(); }
 });
 
-test("helper-asks.py: a running command hides, two helpers with one command, and past the hook's 30 minutes", async () => {
+test("helper-asks.py: off the screen it hides, two helpers with one command, and past the hook's 30 minutes", async () => {
   const w = world();
   try {
-    const CMD = "sleep 120; true # build-step-x";
+    const CMD = "cargo build # build-step-x";
     w.use("ah-1", "u1", CMD);
     w.use("ah-2", "v1", CMD);
     const a = w.hook(), b = w.hook();
     const ra = w.ask(a, 0, "ah-1", CMD), rb = w.ask(b, 0, "ah-2", CMD);
     await w.tick();
-    assert.equal(w.run(400).open.length, 2);
+    // No dialog on the screen (one was allowed and runs): nothing shown, no note.
+    w.screen(WORKING);
+    assert.deepEqual(w.run(400).open, [], "hidden while no dialog is on the screen");
+    assert.equal(w.notes().length, 0);
+    // The main agent's own prompt: the person already sees "Needs you".
+    w.screen(DIALOG);
+    w.status("blocked");
+    assert.deepEqual(w.run(420).open, []);
+    w.status("working");
+    assert.equal(w.run(440).open.length, 2);
     assert.equal(w.notes().length, 2);
-    // One is allowed: its command runs as a child of the session's Claude (here, this test).
-    const job = spawn("sh", ["-c", CMD], { stdio: "ignore" });
-    w.kids.push(job);
-    await w.tick();
-    assert.deepEqual(w.run(450).open, [], "both hidden while a child runs that command");
-    job.kill();
+    w.screen(WORKING);
+    assert.deepEqual(w.run(450).open, []);
     w.result("ah-1", "u1");
-    await w.tick();
+    w.screen(DIALOG);
     const r = w.run(500);
     assert.deepEqual(r.open.map((x) => x.helper), ["type-ah-2"], "the other one still waits");
     assert.ok(r.open[0].noted, "and keeps its note");
