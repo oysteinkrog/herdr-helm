@@ -192,7 +192,7 @@ export class Questions {
       .child(div().flex_1())
       .child(group([
         toggle("q-only", "Questions", !this.everything, () => setPref("questionsAll", false)),
-        toggle("q-every", "All", this.everything, () => setPref("questionsAll", true)),
+        toggle("q-every", "All I sent", this.everything, () => setPref("questionsAll", true)),
       ]))
       .child(group(SCOPES.map(([s, label]) => toggle(`q-scope-${s}`, label, this.scope === s, (cx) => this.setScope(s, cx)))))
       .child(div().id("q-refresh").size(20).flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim).hover((s) => s.bg(hoverBg(t, "background")))
@@ -224,7 +224,7 @@ export class Questions {
       .children(ages.map(([d, label]) => pill(`q-older-${d}`, label, () => markOlderRead(d))));
 
     const empty = !agentList.length ? "No Claude Code agent here yet."
-      : !list.length ? (this.query ? "Nothing matches." : this.everything ? "No messages yet." : "No questions yet. Switch to All to see every message you sent.") : null;
+      : !list.length ? (this.query ? "Nothing matches." : this.everything ? "No messages yet." : "No questions yet. Switch to All I sent to see your commands too.") : null;
     const body = v_flex().id("q-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.list).p(6).gap(1)
       .when(Boolean(this.error), (el) => el.child(div().p(10).text_color(t.ansi1).text_size(11).child(this.error)))
       .when(Boolean(empty), (el) => el.child(div().p(10).text_color(t.dim).text_size(12).child(empty)))
