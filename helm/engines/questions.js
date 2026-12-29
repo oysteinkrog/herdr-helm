@@ -220,8 +220,64 @@ export function unreadCounts(byAddress) {
   return out;
 }
 
+// ---- read marks on every desktop --------------------------------------------------------------
+// Each desktop keeps the marks in a file (bin/questions.py --read-sync). The host copy sends each
+// desktop the marks it lacks and takes back the ones made there, so a row read at home is read at
+// the office too. A mark only grows, and so does the floor, so merging takes the larger of each.
+
+export function mergeRead(a, b) {
+  const seen = { ...(a?.seen ?? {}) };
+  for (const [k, v] of Object.entries(b?.seen ?? {})) if (typeof v === "number" && v > (seen[k] ?? 0)) seen[k] = v;
+  let floor = Math.max(a?.floor ?? 0, b?.floor ?? 0);
+  const keys = Object.keys(seen).filter((k) => seen[k] > floor).sort((x, y) => seen[y] - seen[x]);
+  for (const k of keys.slice(SEEN_KEEP)) floor = Math.max(floor, seen[k]);
+  return { seen: Object.fromEntries(keys.slice(0, SEEN_KEEP).map((k) => [k, seen[k]])), floor };
+}
+
+// The marks `local` has that `remote` lacks, at most `max` of them (a command line has a limit).
+export function readDelta(local, remote, max = 1000) {
+  const seen = {};
+  let n = 0;
+  for (const [k, v] of Object.entries(local.seen ?? {})) {
+    if (v > (remote.floor ?? 0) && v > (remote.seen?.[k] ?? 0)) { seen[k] = v; if (++n >= max) break; }
+  }
+  const floor = (local.floor ?? 0) > (remote.floor ?? 0) ? local.floor : 0;
+  return n || floor ? { seen, ...(floor ? { floor } : {}) } : null;
+}
+
+const remoteRead = new Map(); // machine ("" here) -> { mtime, read }: what its file held last time
+
+export async function syncRead(machines) {
+  for (const m of machines) {
+    const known = remoteRead.get(m);
+    const local = { seen: prefs().questionsSeen ?? {}, floor: prefs().questionsSeenFloor ?? 0 };
+    const delta = known ? readDelta(local, known.read) : null;
+    if (known && !delta && known.checked && Date.now() - known.checked < ALL_REFRESH_MS * 2) continue;
+    try {
+      const r = await exec("sh", ["-c", `exec python3 -I ${scriptFor(m || null)} --read-sync "$1" "$2"`, "questions", JSON.stringify(delta ?? {}), known?.mtime ?? "0"],
+        { timeout: 15000, ...(m ? { on: m } : {}) });
+      if (r.code !== 0) continue;
+      const out = JSON.parse(r.stdout);
+      const read = out.read ?? mergeRead(known?.read, delta ?? {});
+      remoteRead.set(m, { mtime: out.mtime, read, checked: Date.now() });
+      if (!out.read) continue;
+      const now = { seen: prefs().questionsSeen ?? {}, floor: prefs().questionsSeenFloor ?? 0 };
+      const merged = mergeRead(now, out.read);
+      if (JSON.stringify(merged.seen) !== JSON.stringify(now.seen)) setPref("questionsSeen", merged.seen);
+      if (merged.floor !== now.floor) setPref("questionsSeenFloor", merged.floor);
+    } catch { /* that desktop is away; the next tick tries again */ }
+  }
+}
+
+// Mark read every answer older than `days` days: the floor moves up to that time.
+export function markOlderRead(days, nowSec = Math.floor(Date.now() / 1000)) {
+  const { seen, floor } = readMarks();
+  const at = nowSec - days * 86400;
+  if (at > floor) saveSeen(mergeRead({ seen, floor: at }, {}));
+}
+
 // Runs in helm's host copy: scans every Claude agent now and then, marks the focused agent's
-// answers read, and publishes the unread counts for the tab's badge.
+// answers read, publishes the unread counts for the tab's badge, and syncs the read marks.
 export class QuestionsEngine {
   start(cx) {
     this.busy = false;
@@ -242,6 +298,7 @@ export class QuestionsEngine {
         const keep = new Set(list);
         this.last = Object.fromEntries(Object.entries({ ...(this.last ?? {}), ...byAddress }).filter(([a]) => keep.has(a)));
         markFocused(this.last);
+        await syncRead(["", ...new Set(list.map(machineOf).filter(Boolean))]);
         write(KEYS.questions, unreadCounts(this.last));
       } catch { /* the next tick tries again */ } finally { this.busy = false; }
     });

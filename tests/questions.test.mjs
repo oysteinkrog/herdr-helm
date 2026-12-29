@@ -6,7 +6,7 @@ import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { resetHerdr } from "./herdr-stub.mjs";
-import { isQuestion, title, ownWords, shown, isUnread, markSeen, seenKey, unreadCounts, scan, markAllRead, unreadDays, unreadCutoff } from "../helm/engines/questions.js";
+import { isQuestion, title, ownWords, shown, isUnread, markSeen, seenKey, unreadCounts, scan, markAllRead, unreadDays, unreadCutoff, mergeRead, readDelta } from "../helm/engines/questions.js";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "helm", "bin", "questions.py");
 
@@ -206,6 +206,22 @@ test("questions.py: notices typed by programs are not the person's; mid-turn mes
       said("a5", "Handled.", "2026-12-28T10:03:01Z", true),
       human("r2", "Scheduled run of x (timer, 2026-12-28 10:04). You start fresh.", "2026-12-28T10:04:00Z"),
       said("a6", "Ran.", "2026-12-28T10:04:01Z", true),
+      human("m1", "<hc from=\"desk-home/t96\">manager-home: put the backup on the NAS</hc>", "2026-12-28T10:04:10Z"),
+      said("b1", "Ok.", "2026-12-28T10:04:11Z", true),
+      human("m2", "ok all w<hc from=\"t1pj job-system\">New inbox item for x (11:16)</hc>", "2026-12-28T10:04:20Z"),
+      said("b2", "Ok.", "2026-12-28T10:04:21Z", true),
+      human("m3", "manager-home, 18:45: found and slowed down the download", "2026-12-28T10:04:30Z"),
+      said("b3", "Ok.", "2026-12-28T10:04:31Z", true),
+      human("m4", "From manager-agentic (office): both open dcg cases are decided", "2026-12-28T10:04:40Z"),
+      said("b4", "Ok.", "2026-12-28T10:04:41Z", true),
+      human("m5", "Scheduled job-system run due (timer, 14:00): read the inbox", "2026-12-28T10:04:50Z"),
+      said("b5", "Ok.", "2026-12-28T10:04:51Z", true),
+      human("m6", "This session was stopped (a freeze) while it was idle, and resumed", "2026-12-28T10:05:00Z"),
+      said("b6", "Ok.", "2026-12-28T10:05:01Z", true),
+      human("m7", "ultracode. You are the finance-kb session. Oystein asked for you last night.", "2026-12-28T10:05:10Z"),
+      said("b7", "Ok.", "2026-12-28T10:05:11Z", true),
+      human("q0", "So I, Øystein, the CTO, often act as both", "2026-12-28T10:06:00Z"),
+      said("b8", "Understood.", "2026-12-28T10:06:01Z", true),
       human("q1", "add a read button", "2026-12-28T10:10:00Z"),
       tool("t1", "2026-12-28T10:10:01Z"), result("r1", "2026-12-28T10:10:02Z"),
       queued("q2", "also it does not work here", "2026-12-28T10:10:03Z"),
@@ -216,10 +232,34 @@ test("questions.py: notices typed by programs are not the person's; mid-turn mes
     const env = { ...process.env, HOME: emptyHeld(dir), XDG_CACHE_HOME: join(dir, "cache") };
     const ps = JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--transcript", t], { env }).toString()).prompts;
     assert.deepEqual(ps.map((p) => [p.id, p.state, p.answer]), [
+      ["q0", "answered", "Understood."],
       ["q1", "answered", "Done: Read button and a look-back setting."],
       ["q2", "answered", "Done: Read button and a look-back setting."],
       ["q3", "answered", "Done: Read button and a look-back setting."],
       ["q4", "working", ""],
     ]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("read marks merge by the larger value and never turn a read row unread", () => {
+  const office = { seen: { "s:1": 10, "s:2": 5 }, floor: 3 };
+  const home = { seen: { "s:1": 7, "s:3": 12, "s:4": 2 }, floor: 1 };
+  assert.deepEqual(mergeRead(office, home), { seen: { "s:3": 12, "s:1": 10, "s:2": 5 }, floor: 3 });
+  assert.deepEqual(mergeRead(home, office), mergeRead(office, home));
+  assert.deepEqual(readDelta(office, home), { seen: { "s:1": 10, "s:2": 5 }, floor: 3 });
+  assert.equal(readDelta(office, mergeRead(office, home)), null);
+  assert.equal(Object.keys(readDelta({ seen: { a: 1, b: 2, c: 3 }, floor: 0 }, { seen: {}, floor: 0 }, 2).seen).length, 2);
+});
+
+test("questions.py --read-sync keeps one merged file and says when it changed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-r-"));
+  try {
+    const env = { ...process.env, XDG_STATE_HOME: dir };
+    const sync = (delta, since) => JSON.parse(execFileSync("python3", ["-I", SCRIPT, "--read-sync", JSON.stringify(delta), since], { env }).toString());
+    const a = sync({ seen: { "s:1": 10, "s:2": 5 }, floor: 3 }, "0");
+    assert.deepEqual(a.read, { seen: { "s:1": 10, "s:2": 5 }, floor: 3 });
+    assert.equal(sync({}, a.mtime).read, null);
+    const b = sync({ seen: { "s:1": 7, "s:3": 2, "s:4": 20 } }, a.mtime);
+    assert.deepEqual(b.read, { seen: { "s:4": 20, "s:1": 10, "s:2": 5 }, floor: 3 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

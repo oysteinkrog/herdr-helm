@@ -26,7 +26,7 @@ import os
 import sys
 from datetime import datetime
 
-PARSER_VERSION = 6
+PARSER_VERSION = 7
 HEAD = 1200          # characters of a question kept in the list
 ANSWER_HEAD = 400    # characters of an answer kept in the list
 KEEP = 300           # newest messages per session in the list
@@ -45,7 +45,33 @@ INJECTED_PREFIXES = (
     "Scheduled run of ",
     # helm's helper-asks note ("<hc>t1pn is blocked ..."), and a SendMessage from another session.
     "<hc>", "Another Claude session sent a message",
+    # claude-persist and space-freeze resume prompts after a restart or a thaw.
+    "This session was restarted", "This session was stopped",
 )
+# Other programs' prompts and agents' messages typed with hc send, which carry no tag:
+#   "<hc from="<machine>/t96">"  any sender but the person (the address may name a machine)
+#   "Scheduled job-system run due", "Scheduled run of ..."  timers starting a run
+#   "manager-home, 18:45: ...", "From pr-fixer, for manager-prs: ..."  one agent to another
+AGENT_SENDER = re.compile(r"<hc from=\"(?!person\")")
+AGENT_OPENER = re.compile(r"^(?:Scheduled [\w-]+ run\b|From [\w-]+\s*(?:\([^)]{0,40}\)\s*)?[,:]|manager-[\w-]+\s*(?:,|:|\(| \d\d:\d\d))")
+# A first prompt an agent wrote for a session it started: it speaks of the person by name
+# ("Oystein asked for this lane", "an order from Oystein"). The person names himself only in the
+# first person ("I, Øystein, ..."), which this does not match.
+_NAME = r"(?:Oystein|Øystein)"
+PERSON_NAMED = re.compile(
+    rf"\b{_NAME}\s+(?:asked|wants|wanted|said|says|gave|approved|wrote|decided|is|was|has|had)\b"
+    rf"|\b(?:from|by|for|of|tell|ask)\s+{_NAME}\b|\b{_NAME}'s\b|^This is an agent message"
+)
+
+
+def agent_written(text: str) -> bool:
+    """Text that reached the transcript as typed input but came from an agent or a program."""
+    if AGENT_SENDER.search(text):  # also when it landed in the middle of the person's typing
+        return True
+    s = text.lstrip()
+    if AGENT_OPENER.match(s):
+        return True
+    return bool(PERSON_NAMED.search(own_text(s)[:600]))
 
 
 def _artifacts():
@@ -136,7 +162,7 @@ def user_kind(d: dict) -> str:
         return "stop"
     if text.startswith(("<command-name>", "<command-message>", "<local-command")):
         return "stop"
-    if text.startswith(INJECTED_PREFIXES):
+    if text.startswith(INJECTED_PREFIXES) or agent_written(text):
         return "stop"
     if kind is None and text.startswith("<") and not text.startswith("<hc "):
         return "stop"
@@ -333,7 +359,56 @@ def detail(path: str, pid: str) -> dict:
             "answer_ts": p["answer"]["ts"] if p["answer"] else 0, "updates": ups}
 
 
+# ---- read marks, shared by every desktop's panel ----------------------------------------------
+# Each desktop keeps the person's read marks in one file: {"seen": {"<session>:<id>": answer_ts},
+# "floor": ts}. A mark only ever grows (the newest answer time read), and the floor is "every
+# answer at or before this time is read", so two desktops merge by taking the larger value of
+# each and never turn a read row unread. Ids and times only, no text.
+READ_FILE = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "herdr-helm", "questions-read.json")
+READ_KEEP = 3000
+
+
+def merge_read(a: dict, b: dict) -> dict:
+    seen = dict(a.get("seen") or {})
+    for k, v in (b.get("seen") or {}).items():
+        if isinstance(v, (int, float)) and v > seen.get(k, 0):
+            seen[k] = v
+    floor = max(a.get("floor") or 0, b.get("floor") or 0)
+    keys = sorted((k for k in seen if seen[k] > floor), key=lambda k: -seen[k])
+    for k in keys[READ_KEEP:]:
+        floor = max(floor, seen[k])
+    return {"seen": {k: seen[k] for k in keys[:READ_KEEP] if seen[k] > floor}, "floor": floor}
+
+
+def read_sync(delta_json: str, since: str) -> dict:
+    """Merge the panel's new marks into this desktop's file; return the file when it changed
+    since `since` (its mtime in ns, as this call last returned), else only the mtime."""
+    import fcntl
+    delta = json.loads(delta_json or "{}")
+    os.makedirs(os.path.dirname(READ_FILE), exist_ok=True)
+    with open(READ_FILE + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(READ_FILE) as f:
+                cur = json.load(f)
+        except (OSError, ValueError):
+            cur = {}
+        cur = merge_read(cur, {}) if cur else {"seen": {}, "floor": 0}
+        merged = merge_read(cur, delta)
+        if merged != cur or not os.path.exists(READ_FILE):
+            fd, tmp = tempfile.mkstemp(dir=os.path.dirname(READ_FILE), prefix=".read-")
+            with os.fdopen(fd, "w") as f:
+                json.dump(merged, f, separators=(",", ":"))
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, READ_FILE)
+        mtime = str(os.stat(READ_FILE).st_mtime_ns)
+    return {"mtime": mtime, "read": merged if mtime != since else None}
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 3 and argv[0] == "--read-sync":
+        json.dump(read_sync(argv[1], argv[2]), sys.stdout)
+        return 0
     _artifacts().held_sessions()  # no list, no run
     # A log named directly: never one of a session under a data hold (artifacts.py's list).
     if len(argv) >= 2 and argv[0] in ("--detail", "--transcript"):

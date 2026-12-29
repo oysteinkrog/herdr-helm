@@ -9,7 +9,7 @@ import { theme, run, checking } from "herdr";
 import { icon, hoverBg, spinner } from "../lib/ui.js";
 import { prefs, setPref } from "../lib/store.js";
 import { ago } from "../engines/artifacts.js";
-import { REFRESH_MS, UNREAD_DAYS, scopeAgents, scan, detail, rows, title, shown, markRead, markAllRead, markFocused, unreadDays } from "../engines/questions.js";
+import { REFRESH_MS, UNREAD_DAYS, scopeAgents, scan, detail, rows, title, shown, markRead, markAllRead, markOlderRead, markFocused, unreadDays } from "../engines/questions.js";
 
 const SCOPES = [["agent", "Agent"], ["space", "Space"], ["all", "All"]];
 
@@ -119,9 +119,11 @@ export class Questions {
     return v_flex().id(`q-${r.agent.address}-${p.id}`).px(8).py(6).gap(2).rounded(7).cursor_pointer().flex_none()
       .hover((s) => s.bg(hoverBg(t, "background")))
       .on_click((_e, cx) => this.openRow(r, cx))
-      .child(h_flex().gap(8).items_center()
-        .child(div().w(12).flex_none().flex().justify_center().child(mark))
-        .child(div().flex_1().min_w(0).truncate().text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold()).child(r.title || title(p.text) || "(empty)"))
+      // The whole prompt as the person wrote it, wrapped, not one sentence picked out of it.
+      .child(h_flex().gap(8).items_start()
+        .child(div().w(12).h(18).flex_none().flex().items_center().justify_center().child(mark))
+        .child(div().flex_1().min_w(0).text_color(r.question ? t.foreground : t.muted).when(r.unread, (e) => e.font_semibold())
+          .child(`${shown(p.text).replace(/\s+/g, " ").trim()}${(p.text ?? "").length >= 1200 ? " …" : ""}` || r.title || "(empty)"))
         .when(p.updates > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`+${p.updates}`)))
         .when(r.unread, (e) => e.child(div().id(`q-read-${r.agent.address}-${p.id}`).flex_none().px(6).py(1).rounded(5).text_size(10.5).text_color(t.muted)
           .border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(hoverBg(t, "background")).text_color(t.foreground))
@@ -213,6 +215,13 @@ export class Questions {
       .child(pill("q-days", `${days} ${days === 1 ? "day" : "days"}`, () => setPref("questionsUnreadDays", UNREAD_DAYS[(UNREAD_DAYS.indexOf(days) + 1) % UNREAD_DAYS.length])))
       .child(div().flex_1())
       .when(unread > 0, (e) => e.child(pill("q-read-all", "Mark all read", () => markAllRead(unreadRows))));
+    // Mark read only the older answers: each age shorter than the look-back that has unread rows.
+    const nowSec = Date.now() / 1000;
+    const AGES = [[1, "1 day"], [3, "3 days"], [7, "1 week"], [14, "2 weeks"]];
+    const ages = AGES.filter(([d]) => d < days && unreadRows.some((r) => r.p.answer_ts < nowSec - d * 86400));
+    const olderBar = h_flex().flex_none().px(10).pb(4).gap(6).items_center().text_size(11).text_color(t.dim)
+      .child(div().child("Mark read if older than"))
+      .children(ages.map(([d, label]) => pill(`q-older-${d}`, label, () => markOlderRead(d))));
 
     const empty = !agentList.length ? "No Claude Code agent here yet."
       : !list.length ? (this.query ? "Nothing matches." : this.everything ? "No messages yet." : "No questions yet. Switch to All to see every message you sent.") : null;
@@ -223,6 +232,6 @@ export class Questions {
 
     return v_flex().id("questions").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(header)
-      .child(this.open ? this.reading(t) : v_flex().flex_1().min_h(0).child(searchBar).child(readBar).child(body));
+      .child(this.open ? this.reading(t) : v_flex().flex_1().min_h(0).child(searchBar).child(readBar).when(ages.length > 0, (e) => e.child(olderBar)).child(body));
   }
 }
