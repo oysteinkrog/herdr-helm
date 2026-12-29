@@ -6,8 +6,8 @@
 //
 // From the space-freeze mod and herdr-space-folders' frozen-space code (ours, and MIT, see
 // NOTICE). Changed for helm: one module, the script inside helm, and a version check.
-import { exec, appHome, shared } from "herdr";
-import { KEYS, read, write } from "../lib/store.js";
+import { exec, appHome, shared, notify } from "herdr";
+import { KEYS, read, write, update } from "../lib/store.js";
 
 export const SCRIPT_VERSION = "2";
 
@@ -153,4 +153,91 @@ export function frozenActions(spaceList, paneList, terms, frozen, last = new Set
     }
   }
   return { actions, idle: next };
+}
+
+// ---- Freeze and Thaw in the background ---------------------------------------------------------
+// A freeze can take minutes (it may compact a big Claude context first), and the dialog used to
+// stay open, modal, until it ended. Now the dialog only queues the job in shared "helm.freeze.jobs"
+// and closes; the host runs it and ends it with a toast. shared state outlives the dialog, and
+// the host copy (the status bar) outlives every overlay. A job the host had started when it was
+// reloaded is not run again (its freeze.sh may still be running): it is dropped after
+// JOB_STALE_MS with a note to look at the space.
+export const JOB_STALE_MS = 20 * 60 * 1000; // longer than version + freeze + list timeouts (19 min)
+
+export function queueJob(op, space) {
+  return update(KEYS.freezeJobs, {}, (jobs) => {
+    if (jobs[space.id]) return false;
+    jobs[space.id] = { token: `${Date.now()}-${Math.random().toString(36).slice(2)}`, op, name: space.name, machine: space.machine ?? null, local: space.machine ? space.id.slice(space.machine.length + 1) : space.id, at: Date.now(), started: null };
+    return true;
+  });
+}
+
+export const pendingJobs = () => read(KEYS.freezeJobs, {});
+
+export class FreezeJobs {
+  constructor({ run = freezeSh, toast = notify, now = () => Date.now() } = {}) {
+    this.run = run; this.toast = toast; this.now = now;
+    this.mine = new Set(); // jobs this build of the host started
+  }
+
+  start(cx) {
+    cx.timer.every(1000, (cx) => this.tick(cx));
+  }
+
+  tick(cx) {
+    const jobs = pendingJobs();
+    for (const [id, j] of Object.entries(jobs)) {
+      if (j.started && !this.mine.has(id)) {
+        if (this.now() - j.started > JOB_STALE_MS) {
+          update(KEYS.freezeJobs, {}, (all) => { if (all[id]?.token === j.token) delete all[id]; });
+          this.toast({ title: `${j.op === "thaw" ? "Thaw" : "Freeze"} of ${j.name}: no result`, body: "Helm was reloaded while it ran. Look at the space to see whether it finished.", level: "warning" });
+        }
+        continue;
+      }
+      if (j.started) continue;
+      this.mine.add(id);
+      update(KEYS.freezeJobs, {}, (all) => { if (all[id]?.token === j.token) all[id].started = this.now(); });
+      cx.spawn(async (cx) => { await this.runJob(id, j); cx.notify(); });
+    }
+  }
+
+  async runJob(id, j) {
+    const m = j.machine;
+    let toast;
+    try {
+      await checkVersion(m);
+      if (j.op === "freeze") {
+        const r = await this.run(m, "freeze", j.local, j.name);
+        if (r.frozen > 0) mark(id, { count: r.frozen, at: new Date().toISOString() });
+        toast = freezeToast(j.name, r);
+      } else {
+        const r = await this.run(m, "thaw", j.local);
+        if (!r.left) mark(id, null);
+        toast = thawToast(j.name, r);
+      }
+    } catch (e) {
+      toast = { title: `Could not ${j.op} ${j.name}`, body: String(e.message ?? e), level: "error" };
+    }
+    await refresh(m).catch(() => null);
+    // Clear only this job: a newer one for the same space may have been queued meanwhile.
+    update(KEYS.freezeJobs, {}, (all) => { if (all[id]?.token === j.token) delete all[id]; });
+    this.mine.delete(id);
+    this.toast(toast);
+  }
+}
+
+export function freezeToast(name, r) {
+  return {
+    title: `Froze ${name}`,
+    body: r.failed.length ? `${r.frozen} stopped. Could not stop: ${r.failed.join(", ")}.` : `${r.frozen} stopped. The space shows a Frozen tab: open it and press Enter to thaw.`,
+    level: r.failed.length ? "warning" : "success",
+  };
+}
+
+export function thawToast(name, r) {
+  return {
+    title: `Thawed ${name}`,
+    body: r.left ? `${r.thawed} started again. ${r.left} could not start because something else runs in their terminal now: pick Thaw again when it is free.` : `${r.thawed} started again.`,
+    level: r.left ? "warning" : "success",
+  };
 }

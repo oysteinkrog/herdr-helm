@@ -11,6 +11,8 @@ export const KEYS = {
   tree: "helm.tree",
   freeze: "helm.freeze",
   freezeRev: "helm.freeze.rev",
+  // Freezes and thaws the host runs in the background ({ spaceId: { op, name, machine, local, at, started } }).
+  freezeJobs: "helm.freeze.jobs",
   killed: "helm.killed",
   killedRev: "helm.killed.rev",
   order: "helm.spaces.order",

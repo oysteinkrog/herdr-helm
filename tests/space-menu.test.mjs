@@ -4,6 +4,7 @@ import { resetHerdr } from "./herdr-stub.mjs";
 import { SpaceMenu } from "../helm/parts/space-menu.js";
 import { Freeze, Thaw, what, programs, busyOnes, freezeToast, thawToast } from "../helm/parts/freeze.js";
 import { KEYS } from "../helm/lib/store.js";
+import { FreezeJobs, JOB_STALE_MS } from "../helm/engines/freeze.js";
 
 const H = globalThis.__herdr;
 const space = { id: "sp1", name: "web", machine: null, tabs: [] };
@@ -45,22 +46,53 @@ const fakeScript = (answers) => async (_cmd, args) => {
   return { code: 0, stdout: JSON.stringify(answers[sub] ?? []), stderr: "" };
 };
 
-test("freeze runs freeze.sh, marks the space frozen and closes with a toast", async () => {
+test("Freeze queues the job and closes at once; the host runs it and ends with a toast", async () => {
   resetHerdr({ spaces: [space], exec: fakeScript({ freeze: { frozen: 2, failed: [] }, list: [{ space: "sp1", count: 2, frozen_at: "x", addresses: ["t1"] }] }) });
   const f = new Freeze();
   f.init({ space: "sp1" }, null);
-  await f.go({ notify() {} });
+  f.go({ notify() {} });
+  assert.equal(H.notices.at(-1).title, "Freezing web");
+  assert.equal(H.store.get(KEYS.freezeJobs).sp1.op, "freeze");
+  f.go({ notify() {} });
+  assert.match(f.error, /already being frozen/);
+  const jobs = new FreezeJobs();
+  const spawned = [];
+  jobs.tick({ spawn: (fn) => spawned.push(fn({ notify() {} })) });
+  assert.ok(H.store.get(KEYS.freezeJobs).sp1.started);
+  jobs.tick({ spawn: (fn) => spawned.push(fn({ notify() {} })) });
+  assert.equal(spawned.length, 1);
+  await Promise.all(spawned);
   assert.equal(H.notices.at(-1).title, "Froze web");
   assert.deepEqual(Object.keys(H.store.get(KEYS.freeze)), ["sp1"]);
+  assert.deepEqual(H.store.get(KEYS.freezeJobs), {});
 });
 
-test("thaw refuses when the script on that machine is another version", async () => {
+test("a background thaw refuses when the script on that machine is another version", async () => {
   resetHerdr({ spaces: [space], exec: async (_c, args) => (args[3] === "version" ? { code: 0, stdout: "1\n", stderr: "" } : { code: 0, stdout: "[]", stderr: "" }) });
   const t = new Thaw();
-  t.init({ space: "sp1" }, null);
-  await t.go({ notify() {} });
-  assert.match(t.error, /version 1, this helm needs 2/);
-  assert.equal(H.notices.length, 0);
+  t.init({ space: "sp1" }, { spawn() {} });
+  assert.equal(H.notices.at(-1).title, "Thawing web");
+  const spawned = [];
+  new FreezeJobs().tick({ spawn: (fn) => spawned.push(fn({ notify() {} })) });
+  await Promise.all(spawned);
+  assert.match(H.notices.at(-1).body, /version 1, this helm needs 2/);
+  assert.deepEqual(H.store.get(KEYS.freezeJobs), {});
+});
+
+test("a job started by an older host is not run again, and is dropped with a note once stale", () => {
+  resetHerdr({ spaces: [space] });
+  H.store.set(KEYS.freezeJobs, { sp1: { op: "freeze", name: "web", machine: null, local: "sp1", at: 1, started: 1000 } });
+  assert.ok(JOB_STALE_MS > (120 + 900 + 120) * 1000, "a freeze may still run until its three timeouts pass");
+  let now = 2000;
+  const jobs = new FreezeJobs({ now: () => now });
+  const spawned = [];
+  jobs.tick({ spawn: (fn) => spawned.push(fn) });
+  assert.equal(spawned.length, 0);
+  now = 1000 + JOB_STALE_MS + 1;
+  jobs.tick({ spawn: (fn) => spawned.push(fn) });
+  assert.equal(spawned.length, 0);
+  assert.deepEqual(H.store.get(KEYS.freezeJobs), {});
+  assert.match(H.notices.at(-1).title, /no result/);
 });
 
 test("the Frozen tab shows its space as frozen and Enter thaws it, clearing both mirrors", async () => {

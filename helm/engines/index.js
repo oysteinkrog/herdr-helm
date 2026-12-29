@@ -11,6 +11,7 @@ import { readState, loadConfig } from "./asks/state.js";
 import { prefs } from "../lib/store.js";
 import { loadScope } from "./scope.js";
 import { outOfSight } from "./spaces/live.js";
+import { FreezeJobs } from "./freeze.js";
 
 // The agent that has waited longest, then the next one each time from there, then round again:
 // one per agent, in any space on any machine. null when nobody waits.
@@ -34,6 +35,7 @@ export function startEngines(cx, commands) {
   new AgentsEngine().start(cx);
   new QuestionsEngine().start(cx);
   new HelperAsksEngine().start(cx);
+  new FreezeJobs().start(cx);
 
   const asks = new AsksEngine();
   const config = (cx) => cx.spawn(async (cx) => { asks.config = await loadConfig(); asks.reset(); cx.notify(); });
