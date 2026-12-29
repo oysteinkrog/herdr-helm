@@ -79,3 +79,51 @@ test("each window keeps a Frozen tab in a frozen space and closes its idle shell
   r = frozenActions([withTab], [modPane], [], new Set(), r.idle);
   assert.deepEqual(r.actions, [{ type: "tab.close", args: { id: "tb2", confirmed: true } }]);
 });
+
+test("right after a freeze the window adds the Frozen tab and closes the idle shell within seconds", async () => {
+  const { resetHerdr } = await import("./herdr-stub.mjs");
+  const { settleFrozen } = await import("../helm/engines/freeze.js");
+  const H = globalThis.__herdr;
+  resetHerdr({
+    spaces: [{ id: "office/sp1", name: "web", machine: "office", tabs: [{ id: "office/tb1", name: "1" }] }],
+    panes: [{ pane: "office/p1", terminal: "office/t1", tab: "office/tb1", program: { shell: true }, status: null }],
+    terminals: [{ address: "office/t1", state: "live", labels: { "herdr.space": "sp1", "herdr.frozen": "claude" } }],
+  });
+  let slept = 0;
+  const cx = { sleep: async () => {
+    slept++;
+    // The window made the tab the first round asked for.
+    if (!H.spaces[0].tabs.some((t) => t.name === "Frozen")) {
+      H.spaces[0].tabs.push({ id: "office/tbF", name: "Frozen" });
+      H.panes.push({ pane: "office/pF", terminal: null, mod: "helm", tab: "office/tbF" });
+    }
+    // The shell's pane goes once closed.
+    if (H.runs.some(([n]) => n === "pane.close")) H.panes = H.panes.filter((p) => p.pane !== "office/p1");
+  } };
+  await settleFrozen("office/sp1", cx);
+  const names = H.runs.map(([n]) => n);
+  assert.equal(names[0], "tab.new");
+  assert.equal(H.runs[0][1].props.space, "sp1");
+  assert.ok(names.includes("pane.close"));
+  assert.ok(slept <= 3, `took ${slept} rounds`);
+});
+
+test("settleFrozen waits for the frozen label to arrive before it closes the shell", async () => {
+  const { resetHerdr } = await import("./herdr-stub.mjs");
+  const { settleFrozen } = await import("../helm/engines/freeze.js");
+  const H = globalThis.__herdr;
+  resetHerdr({
+    spaces: [{ id: "sp2", name: "api", machine: null, tabs: [{ id: "tb1", name: "1" }, { id: "tbF", name: "Frozen" }] }],
+    panes: [{ pane: "p1", terminal: "t1", tab: "tb1", program: { shell: true }, status: null }, { pane: "pF", terminal: null, mod: "helm", tab: "tbF" }],
+    terminals: [{ address: "t1", state: "live", labels: { "herdr.space": "sp2" } }],
+  });
+  let slept = 0;
+  const cx = { sleep: async () => {
+    slept++;
+    if (slept === 2) H.terminals[0].labels["herdr.frozen"] = "claude";
+    if (H.runs.some(([n]) => n === "pane.close")) H.panes = H.panes.filter((p) => p.pane !== "p1");
+  } };
+  await settleFrozen("sp2", cx);
+  assert.ok(H.runs.some(([n, a]) => n === "pane.close" && a.pane === "p1"));
+  assert.ok(!H.runs.some(([n]) => n === "tab.new"));
+});

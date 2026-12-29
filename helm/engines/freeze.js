@@ -6,7 +6,7 @@
 //
 // From the space-freeze mod and herdr-space-folders' frozen-space code (ours, and MIT, see
 // NOTICE). Changed for helm: one module, the script inside helm, and a version check.
-import { exec, appHome, shared, notify } from "herdr";
+import { exec, appHome, shared, notify, spaces, panes, terminals, run } from "herdr";
 import { KEYS, read, write, update } from "../lib/store.js";
 
 export const SCRIPT_VERSION = "2";
@@ -197,11 +197,11 @@ export class FreezeJobs {
       if (j.started) continue;
       this.mine.add(id);
       update(KEYS.freezeJobs, {}, (all) => { if (all[id]?.token === j.token) all[id].started = this.now(); });
-      cx.spawn(async (cx) => { await this.runJob(id, j); cx.notify(); });
+      cx.spawn(async (cx) => { await this.runJob(id, j, cx); cx.notify(); });
     }
   }
 
-  async runJob(id, j) {
+  async runJob(id, j, cx = null) {
     const m = j.machine;
     let toast;
     try {
@@ -210,6 +210,7 @@ export class FreezeJobs {
         const r = await this.run(m, "freeze", j.local, j.name);
         if (r.frozen > 0) mark(id, { count: r.frozen, at: new Date().toISOString() });
         toast = freezeToast(j.name, r);
+        if (r.frozen > 0) await settleFrozen(id, cx);
       } else {
         const r = await this.run(m, "thaw", j.local);
         if (!r.left) mark(id, null);
@@ -223,6 +224,30 @@ export class FreezeJobs {
     update(KEYS.freezeJobs, {}, (all) => { if (all[id]?.token === j.token) delete all[id]; });
     this.mine.delete(id);
     this.toast(toast);
+  }
+}
+
+// Right after a freeze: give the space its Frozen tab and close its idle shells now, instead of
+// waiting for the 15 s pass (two passes, so 15 to 45 s of an empty shell). freeze.sh does this
+// itself only through a window on the space's own machine; with that window closed, the shell
+// was what the person saw. Up to 10 rounds, 1 s apart; a shell closes once it was idle at two
+// rounds in a row.
+export async function settleFrozen(id, cx, rounds = 10) {
+  let idle = new Set();
+  frozenAdded.delete(id); // a fresh freeze always gets its tab, even soon after an earlier one
+  for (let i = 0; i < rounds; i++) {
+    const list = spaces().filter((s) => s.id === id);
+    if (!list.length) return;
+    const { actions, idle: next } = frozenActions(list, panes(), terminals(), new Set([id]), idle, Date.now(),
+      (s) => (s.machine ? s.id.slice(s.machine.length + 1) : s.id));
+    for (const a of actions) run(a.type, a.args);
+    // Done when the tab is there and no terminal pane is left in the space. Labels may still be on
+    // their way (about 1 s), so an idle shell without one yet keeps the loop going.
+    const tabIds = new Set((list[0].tabs ?? []).map((t) => t.id));
+    if (frozenTabs(list[0], panes()).length && !panes().some((p) => p.terminal && tabIds.has(p.tab))) return;
+    idle = next;
+    if (!cx?.sleep) return;
+    await cx.sleep(1000);
   }
 }
 
