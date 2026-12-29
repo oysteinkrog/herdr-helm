@@ -426,7 +426,16 @@ def main(argv: list[str]) -> int:
         wanted = [t for t in argv[1].split(",") if t]
     art = _artifacts()
     out = {"terminals": [], "errors": []}
+    # A first read of many long transcripts (after a parser change) can take minutes, and the
+    # panel waits 30 s: past this budget the rest are left for the next refresh, which goes on
+    # from the cache that this run saved. They come back without prompts and with `pending`.
+    import time
+
+    deadline = time.monotonic() + float(os.environ.get("HELM_QUESTIONS_BUDGET", "18"))
     for address in wanted:
+        if time.monotonic() > deadline:
+            out["terminals"].append({"address": address, "pending": True})
+            continue
         detail_ = art.hc("get", address)
         if not isinstance(detail_, dict):
             out["errors"].append(f"{address}: hc get failed")

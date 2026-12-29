@@ -175,7 +175,7 @@ export async function scan(addresses) {
       const r = await exec("sh", ["-c", `exec python3 -I ${scriptFor(m)} --terminals "$1"`, "questions", list.map(local).join(",")], { timeout: 30000, ...(m ? { on: m } : {}) });
       if (r.code !== 0) { errors.push(`${m ?? "here"}: ${(r.stderr || r.stdout).trim().split("\n").pop() || `exit ${r.code}`}`); return; }
       const data = JSON.parse(r.stdout);
-      for (const t of data.terminals ?? []) byAddress[m ? `${m}/${t.address}` : t.address] = t;
+      for (const t of data.terminals ?? []) if (!t.pending) byAddress[m ? `${m}/${t.address}` : t.address] = t;
       if (data.errors?.length) errors.push(...data.errors);
     } catch (e) { errors.push(`${m ?? "here"}: ${e}`); }
   }));
