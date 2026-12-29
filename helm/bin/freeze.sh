@@ -11,6 +11,7 @@
 #   freeze.sh background SPACE     JSON: the background work that would block a freeze (dry run)
 #   freeze.sh backup SPACE         copy the Claude transcripts of a frozen space that has no copy yet
 #   freeze.sh version              the version of these commands and their output (a number)
+#   freeze.sh features             JSON: the optional switches below that this copy knows
 #
 # SPACE is the space id as this machine's core knows it (no "<machine>/" prefix).
 #
@@ -47,6 +48,16 @@
 # puts back in that tab, names the tabs again and closes the Frozen tab. When no herdr-app window
 # runs on this machine, freeze leaves the shells as version 1 did.
 #
+# Switches for freeze (environment, all optional; without them freeze works as before):
+#   FREEZE_PRECHECK=CMD   right before the first TERM, after the plan, the job and background
+#                         checks and any compaction: if `bash -c CMD` fails, freeze stops nothing
+#                         and fails with "not frozen: no longer quiet: <its output>"
+#   FREEZE_TERM_WAIT=N    seconds to wait after the first TERM before going on (default 15)
+#   FREEZE_GRACEFUL=1     never go on to TERM the whole tree or KILL: a program that has not
+#                         ended when the wait is over counts as failed
+# Every {"error": ...} printed before freeze sent any TERM carries "untouched": true; an error
+# after a TERM has no such field.
+#
 # helm (herdr-helm) carries this script as mods/helm/bin/freeze.sh. Other tools call it by path
 # too, so its commands, arguments and JSON output change only together with them, and VERSION
 # goes up when they do. helm will not freeze or thaw with a script of another version.
@@ -74,7 +85,16 @@ unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
 HC=$(command -v hc || echo "$HOME/.local/bin/hc")
 APP=$(command -v herdr-app || echo "$HOME/.local/bin/herdr-app")
 
-die() { jq -cn --arg e "$*" '{error:$e}'; exit 1; }
+# TERM_SENT: freeze has sent a TERM to some program. An error before that carries untouched:true.
+TERM_SENT=0
+die() {
+  # The text goes on stdin: a long one (a precheck's output) would not fit in one argument.
+  printf '%s' "$*" | jq -Rsc --argjson u "$([ "$TERM_SENT" = 0 ] && echo true || echo false)" \
+    'if $u then {error:., untouched:true} else {error:.} end'
+  exit 1
+}
+FEATURES='{"features":["precheck","graceful","term_wait","untouched"]}'
+TERM_WAIT=${FREEZE_TERM_WAIT:-15}
 SHELLS=" fish bash zsh sh dash nu login "
 
 # Every descendant of a pid, oldest first.
@@ -570,9 +590,13 @@ stop_one() {
   addr=$(jq -r .address <<<"$e"); pid=$(jq -r '.pid // empty' <<<"$e"); cpid=$(jq -r '.claude_pid // empty' <<<"$e")
   sid=$(jq -r '.session // empty' <<<"$e")
   [ -n "$pid" ] || return 0
-  if [ -n "$cpid" ]; then kill -TERM "$cpid" 2>/dev/null; else kill -TERM "$pid" 2>/dev/null; fi
-  wait_idle "$addr" 15 || { signal_tree TERM "$pid"; wait_idle "$addr" 5; } \
-    || { signal_tree KILL "$pid"; wait_idle "$addr" 3; } || return 1
+  if [ -n "$cpid" ]; then kill -TERM "$cpid" 2>/dev/null && TERM_SENT=1; else kill -TERM "$pid" 2>/dev/null && TERM_SENT=1; fi
+  if [ "${FREEZE_GRACEFUL:-0}" = 1 ]; then
+    wait_idle "$addr" "$TERM_WAIT" || return 1
+  else
+    wait_idle "$addr" "$TERM_WAIT" || { TERM_SENT=1; signal_tree TERM "$pid"; wait_idle "$addr" 5; } \
+      || { signal_tree KILL "$pid"; wait_idle "$addr" 3; } || return 1
+  fi
   # claude-persist must not bring a frozen session back after a reboot.
   if [ -n "$sid" ]; then
     for f in "$PERSIST_DIR/$sid"@*.json; do [ -e "$f" ] && rm -f "$f"; done
@@ -629,6 +653,7 @@ jobs_of() {
 freeze() {
   local space=$1 name=${2:-} p busy e out=() failed=()
   [ -f "$STATE/$space.json" ] && die "this space is already frozen"
+  [[ "$TERM_WAIT" =~ ^[0-9]+$ ]] && [ "$TERM_WAIT" -ge 1 ] || die "FREEZE_TERM_WAIT must be a whole number of seconds, 1 or more"
   p=$(plan "$space") || { echo "$p"; exit 1; }
   busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
@@ -663,6 +688,11 @@ freeze() {
     [ -z "$busy" ] || die "not frozen: still busy after compacting: $busy"
     jobs=$(jobs_of "$p")
     [ -z "$jobs" ] || [ "${FREEZE_FORCE:-0}" = 1 ] || die "not frozen: a job started in this space still runs: $jobs"
+  fi
+  # The caller's last word, right before the first TERM: nothing has been stopped yet.
+  if [ -n "${FREEZE_PRECHECK:-}" ]; then
+    local pre
+    pre=$(bash -c "$FREEZE_PRECHECK" 2>&1) || die "not frozen: no longer quiet: $pre"
   fi
   while IFS= read -r e; do
     if stop_one "$e"; then
@@ -704,6 +734,19 @@ thaw_shell() {
   "$HC" label "$target" "herdr.frozen=$kind" >/dev/null 2>&1
   sleep 1
   echo "$target"
+}
+
+# 0: hc says the terminal is gone (not live, or no such terminal). 1: live. 2: could not tell.
+term_gone() {
+  local g rc
+  g=$("$HC" get "$1" --json 2>&1); rc=$?
+  if [ "$rc" = 0 ]; then
+    case "$(jq -r '.state // empty' <<<"$g" 2>/dev/null)" in
+      live) return 1 ;; "") return 2 ;; *) return 0 ;;
+    esac
+  fi
+  [ "$rc" = 3 ] && [ "$(jq -r '.error.kind // empty' <<<"$g" 2>/dev/null)" = not_found ] && return 0
+  return 2
 }
 
 # Start one saved program again: in its terminal when that is still an idle shell of this space,
@@ -751,8 +794,10 @@ thaw_one() {
   local sent=0
   "$HC" send "$target" "bash $(printf %q "$run")" >/dev/null 2>&1 && sent=1
   # A reused terminal can still read as live while its shell is closing (a freeze followed at
-  # once by a thaw): then the send fails, or the terminal is gone right after. Start a new shell.
-  if [ -z "$THAW_ADDR" ] && { [ "$sent" = 0 ] || { sleep 0.5; [ "$("$HC" get "$target" --json 2>/dev/null | jq -r .state)" != live ]; }; }; then
+  # once by a thaw): then the send fails, or the terminal is gone right after. Start a new shell,
+  # but after a send that worked only when hc says the terminal is really gone: a failed hc get
+  # alone must not start the program a second time.
+  if [ -z "$THAW_ADDR" ] && { [ "$sent" = 0 ] || { sleep 0.5; term_gone "$target"; }; }; then
     "$HC" label "$target" "herdr.frozen=" >/dev/null 2>&1
     target=$(thaw_shell "$space" "$name" "$tab" "$cwd" "$kind") || { THAW_ERR="no new terminal after $target closed"; return 1; }
     THAW_ADDR=$target
@@ -832,5 +877,6 @@ case "${1:-}" in
   backup) backup_space "${2:?space id}" ;;
   list) list ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  features) echo "$FEATURES" ;;
+  *) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
