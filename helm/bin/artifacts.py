@@ -109,12 +109,33 @@ def session_for_pid(pid: int) -> dict | None:
     return data if isinstance(data, dict) and isinstance(data.get("sessionId"), str) else None
 
 
+_CHILDREN: dict[int, list[int]] | None = None
+
+
+def _children_map() -> dict[int, list[int]]:
+    """Parent pid -> child pids, read from /proc once per run. One `pgrep -P` per process read
+    all of /proc each time (about 0.15 s), and a scan of 46 terminals through a wrapper such as
+    aiolos-rc took over 18 s (2026-12-29)."""
+    global _CHILDREN
+    if _CHILDREN is None:
+        m: dict[int, list[int]] = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/stat", "rb") as fh:
+                    stat = fh.read()
+                # The command name (field 2) may hold spaces and ")": the ppid comes after the last ")".
+                ppid = int(stat[stat.rindex(b")") + 2:].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            m.setdefault(ppid, []).append(int(name))
+        _CHILDREN = m
+    return _CHILDREN
+
+
 def child_pids(pid: int) -> list[int]:
-    try:
-        out = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True, timeout=3, check=False).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    return [int(x) for x in out.split() if x.isdigit()]
+    return list(_children_map().get(pid, []))
 
 
 def claude_session_in(terminal: dict) -> dict | None:
