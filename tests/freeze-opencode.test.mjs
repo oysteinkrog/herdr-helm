@@ -161,3 +161,22 @@ test("a bash that runs a script is not an interactive shell: its child is the pr
   assert.equal(p.terminals[0].kind, "opencode");
   assert.equal(p.terminals[0].session, "ses_wrapped");
 });
+
+// A jobd job inherits HC_TERMINAL_ID but runs in jobd's own unit and goes on after a freeze.
+const canUnit = (() => { try { execFileSync("systemctl", ["--user", "is-system-running"], { stdio: "ignore" }); return true; } catch (e) { return e.status === 1; } })();
+test("a job in jobd's own unit (builds.slice/job-*.service) does not block freeze; a plain one does", { skip: !canUnit }, async () => {
+  const { home, run } = setup({});
+  const oc = fakeOpencode(home, []);
+  const unit = `job-helmtest-${process.pid}.service`;
+  execFileSync("systemd-run", ["--user", "--quiet", "--collect", "--slice=builds.slice", `--unit=${unit}`, "-E", "HC_TERMINAL_ID=t8", "sleep", "60"]);
+  try {
+    await new Promise((r) => setTimeout(r, 300));
+    writeFileSync(join(home, "terms.json"), JSON.stringify({ t1: live("t1", oc.pid), t8: { address: "t8", name: "old", state: "finished", labels: { "herdr.space": "sp1" } } }));
+    assert.deepEqual(run("plan", "sp1").jobs ?? [], []);
+    const plain = fakeOpencode(home, [], { HC_TERMINAL_ID: "t8" });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(run("plan", "sp1").jobs, [`t8 (finished): opencode (${plain.pid})`]);
+  } finally {
+    execFileSync("systemctl", ["--user", "stop", unit]);
+  }
+});

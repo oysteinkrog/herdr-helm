@@ -190,7 +190,8 @@ space_jobs() {
   local py
   # The script goes in a variable: a heredoc on python3 would take the stdin the input comes on.
   py=$(cat <<'PY'
-import os, sys, json
+import os, sys, json, re
+jobd = re.compile(r"(?:^|/)builds\.slice/job-[^/\n]*\.service(?:/|$)", re.M)
 # comm holds at most 15 bytes of a name.
 ignore = {n[:15] for n in sys.argv[1].split()}
 terms = [l.split() for l in sys.stdin.read().splitlines() if len(l.split()) == 2]
@@ -208,6 +209,13 @@ for d in os.listdir("/proc"):
         # An ssh ControlMaster names itself "ssh: <path> [mux]": a connection, not work.
         if comm == "ssh" and b"[mux]" in open(f"/proc/{d}/cmdline", "rb").read():
             continue
+        # A jobd job inherits HC_TERMINAL_ID but runs in jobd's own unit
+        # (.../builds.slice/job-<id>.service) and goes on after a freeze: not the space's job.
+        try:
+            if jobd.search(open(f"/proc/{d}/cgroup").read()):
+                continue
+        except OSError:
+            pass
         try:
             env = open(f"/proc/{d}/environ", "rb").read().split(b"\0")
             tid = next((e[15:].decode() for e in env if e.startswith(b"HC_TERMINAL_ID=")), None)
