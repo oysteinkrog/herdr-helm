@@ -10,7 +10,7 @@ import { folders, readFile, merge, save, folderOf, key } from "./folders.js";
 import { NewSpaces, spaceLabels } from "./order.js";
 import * as tree from "./tree.js";
 import { liveList, assignColors } from "./live.js";
-import { loadAll } from "../freeze.js";
+import { loadAll, frozenSpaces, frozenActions } from "../freeze.js";
 import { loadKilled } from "../kill.js";
 import { loadStatus, scheduledSpaces, scheduleActions } from "../schedule.js";
 import { localId } from "../../lib/names.js";
@@ -25,6 +25,7 @@ export class SpacesEngine {
     this.frozen(cx);
     cx.timer.every(60000, (cx) => this.frozen(cx));
     this.idle = new Set();
+    this.frozenIdle = new Set();
     this.scheduled(cx);
     cx.timer.every(15000, (cx) => this.scheduled(cx));
     cx.spawn(async (cx) => {
@@ -80,6 +81,10 @@ export class SpacesEngine {
       const { actions, idle } = scheduleActions(spaces(), panes(), terminals(), sched, this.idle);
       this.idle = idle;
       for (const a of actions) run(a.type, a.args);
+      // Frozen spaces: one Frozen tab each, and no idle shells left (engines/freeze.js).
+      const fz = frozenActions(spaces(), panes(), terminals(), frozenSpaces(terminals(), read(KEYS.freeze, {})), this.frozenIdle, Date.now(), localId);
+      this.frozenIdle = fz.idle;
+      for (const a of fz.actions) run(a.type, a.args);
     });
   }
 

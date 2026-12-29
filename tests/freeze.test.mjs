@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resetHerdr } from "./herdr-stub.mjs";
-import { frozenSpaces, frozenTerminals, mergeList, freezeSh, checkVersion, loadAll, mark } from "../helm/engines/freeze.js";
+import { frozenSpaces, frozenTerminals, mergeList, freezeSh, checkVersion, loadAll, mark, frozenActions } from "../helm/engines/freeze.js";
 import { KEYS, read } from "../helm/lib/store.js";
 
 const H = globalThis.__herdr;
@@ -49,4 +49,33 @@ test("a background read drops its result when a freeze happened meanwhile", asyn
   H.exec = async () => ({ code: 0, stdout: '[{"space":"sp1","count":1,"frozen_at":"t","addresses":["t1"]}]', stderr: "" });
   assert.equal(await loadAll([]), true);
   assert.deepEqual(read(KEYS.freeze), { sp1: { count: 1, at: "t", addresses: ["t1"] } });
+});
+
+test("each window keeps a Frozen tab in a frozen space and closes its idle shells", () => {
+  const sp = { id: "box/sp1", tabs: [{ id: "tb1", name: "1" }] };
+  const shell = { pane: "p1", tab: "tb1", terminal: "box/t1", program: { shell: true } };
+  const terms = [{ address: "box/t1", state: "live", labels: { "herdr.frozen": "claude" } }];
+  const frozen = new Set(["box/sp1"]);
+  // No Frozen tab yet: one is made (props name the space on its own machine), no pane closes.
+  let r = frozenActions([sp], [shell], terms, frozen, new Set(), 1e12, () => "sp1");
+  assert.deepEqual(r.actions, [{ type: "tab.new", args: { space: "box/sp1", name: "Frozen", mod: "helm", props: { part: "frozen", space: "sp1" }, focus: false } }]);
+  // Not again within 5 minutes.
+  assert.deepEqual(frozenActions([sp], [shell], terms, frozen, new Set(), 1e12 + 1000).actions, []);
+  // With the tab: the idle shell is noted, then closed at the next check.
+  const withTab = { ...sp, tabs: [...sp.tabs, { id: "tb2", name: "Frozen" }] };
+  const modPane = { pane: "p2", tab: "tb2", terminal: null, mod: "helm" };
+  r = frozenActions([withTab], [shell, modPane], terms, frozen, new Set());
+  assert.deepEqual(r.actions, []);
+  r = frozenActions([withTab], [shell, modPane], terms, frozen, r.idle);
+  assert.deepEqual(r.actions, [{ type: "pane.close", args: { pane: "p1" } }]);
+  // Not: a shell running something, a terminal without the frozen label, a busy agent.
+  const busy = { ...shell, program: { shell: false } };
+  assert.deepEqual(frozenActions([withTab], [busy, modPane], terms, frozen, new Set(["p1"])).actions, []);
+  const unlabelled = [{ address: "box/t1", state: "live", labels: {} }];
+  assert.deepEqual(frozenActions([withTab], [shell, modPane], unlabelled, frozen, new Set(["p1"])).actions, []);
+  // Thawed (no longer frozen at two checks): the left-over Frozen tab goes.
+  r = frozenActions([withTab], [modPane], [], new Set(), new Set());
+  assert.deepEqual(r.actions, []);
+  r = frozenActions([withTab], [modPane], [], new Set(), r.idle);
+  assert.deepEqual(r.actions, [{ type: "tab.close", args: { id: "tb2", confirmed: true } }]);
 });

@@ -103,3 +103,54 @@ export async function loadAll(machineNames) {
   if ((shared(KEYS.freezeRev) ?? 0) !== rev) return false;
   return write(KEYS.freeze, mirror);
 }
+
+// ---- the Frozen tab, kept by every window ----------------------------------------------------
+// freeze.sh swaps a space's idle shells for a Frozen tab only through the window on its own
+// machine. A space frozen while that window was closed kept its shells, and every window then
+// showed an empty shell in place of the Frozen page. So each window also does it, for every
+// frozen space it shows (another machine's too):
+//   tab.new    a frozen space with no Frozen tab gets one (not focused); at most once per 5 min
+//   pane.close a frozen terminal's pane (label herdr.frozen) once a Frozen tab exists and the
+//              terminal is an idle shell (the shell is the foreground program, no status), at
+//              this check and the last one (15 s apart). freeze.sh closes these too; thaw starts
+//              the programs in new terminals when their shells are gone.
+//   tab.close  a second Frozen tab, and a Frozen tab of a space no longer frozen at this check
+//              and the last one (a thaw from another machine's window leaves it behind)
+export const FROZEN_TAB = "Frozen";
+const frozenAdded = new Map();
+export const FROZEN_ADD_EVERY_MS = 5 * 60 * 1000;
+
+export function frozenTabs(space, paneList) {
+  return (space.tabs ?? []).filter((tab) => tab.name === FROZEN_TAB
+    && paneList.every((p) => p.tab !== tab.id || (!p.terminal && p.mod === "helm")))
+    .map((tab) => tab.id).sort();
+}
+
+export function frozenActions(spaceList, paneList, terms, frozen, last = new Set(), now = Date.now(), localId = (s) => s.id) {
+  const actions = [], next = new Set();
+  const byAddr = new Map(terms.map((t) => [t.address, t]));
+  for (const s of spaceList) {
+    const tabs = frozenTabs(s, paneList);
+    if (!frozen.has(s.id)) {
+      for (const id of tabs) { next.add(`tab:${id}`); if (last.has(`tab:${id}`)) actions.push({ type: "tab.close", args: { id, confirmed: true } }); }
+      continue;
+    }
+    if (!tabs.length) {
+      if (now - (frozenAdded.get(s.id) ?? -Infinity) < FROZEN_ADD_EVERY_MS) continue;
+      frozenAdded.set(s.id, now);
+      actions.push({ type: "tab.new", args: { space: s.id, name: FROZEN_TAB, mod: "helm", props: { part: "frozen", space: localId(s) }, focus: false } });
+      continue;
+    }
+    for (const id of tabs.slice(1)) actions.push({ type: "tab.close", args: { id, confirmed: true } });
+    const tabIds = new Set((s.tabs ?? []).map((t) => t.id));
+    for (const p of paneList) {
+      if (!p.terminal || !tabIds.has(p.tab)) continue;
+      const t = byAddr.get(p.terminal);
+      if (t?.state !== "live" || !t.labels?.["herdr.frozen"]) continue;
+      if (!p.program?.shell || p.status) continue;
+      next.add(p.pane);
+      if (last.has(p.pane)) actions.push({ type: "pane.close", args: { pane: p.pane } });
+    }
+  }
+  return { actions, idle: next };
+}
