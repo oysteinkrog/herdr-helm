@@ -55,6 +55,17 @@
 #   FREEZE_TERM_WAIT=N    seconds to wait after the first TERM before going on (default 15)
 #   FREEZE_GRACEFUL=1     never go on to TERM the whole tree or KILL: a program that has not
 #                         ended when the wait is over counts as failed
+#   FREEZE_AGREED="ADDR SESSION ID"  freeze although the Claude in terminal ADDR is in the middle of
+#                         a turn. Only for a session that agreed in writing: SESSION is its full
+#                         session id, ID the message (it goes on stderr). For a session with a /goal,
+#                         which is never idle. The turn is cut. Refuses when another program runs in
+#                         the space, on "blocked" (an open question), a job, real background work
+#                         (so a running git, copy or subagent too, looked at again right before the
+#                         TERM), and when claude-bg cannot tell. It sets FREEZE_GRACEFUL=1,
+#                         FREEZE_COMPACT=0 and a wait of 60 s, and it ignores FREEZE_FORCE.
+# Before the first TERM the plan, with each resume command, goes to plans/SPACE.json in the state
+# folder, so a program that ended without being saved can still be started by hand. When nothing
+# was frozen, freeze ends with exit 1 (its JSON is the same).
 # Every {"error": ...} printed before freeze sent any TERM carries "untouched": true; an error
 # after a TERM has no such field.
 #
@@ -93,8 +104,20 @@ die() {
     'if $u then {error:., untouched:true} else {error:.} end'
   exit 1
 }
-FEATURES='{"features":["precheck","graceful","term_wait","untouched"]}'
+FEATURES='{"features":["precheck","graceful","term_wait","untouched","agreed"]}'
+AGREED=
+if [ -n "${FREEZE_AGREED:-}" ]; then
+  [[ "$FREEZE_AGREED" =~ ^([A-Za-z0-9/_-]+)\ ([0-9a-f-]{36})\ ([A-Za-z0-9_-]+)$ ]] \
+    || die 'FREEZE_AGREED must be "ADDR SESSION ID": the terminal, its full session id and the id of its written yes'
+  AGREED=${BASH_REMATCH[1]} AGREED_SID=${BASH_REMATCH[2]} AGREED_ID=${BASH_REMATCH[3]}
+  FREEZE_GRACEFUL=1; FREEZE_COMPACT=0; FREEZE_FORCE=0; FREEZE_TERM_WAIT=${FREEZE_TERM_WAIT:-60}
+fi
 TERM_WAIT=${FREEZE_TERM_WAIT:-15}
+# The agents in a plan that are busy, as text. The session that agreed may be working, not blocked.
+busy_in() {
+  jq -r --arg a "$AGREED" '[.terminals[] | select(.kind != "shell" and (.status == "blocked"
+    or (.status == "working" and (.kind == "claude" and $a != "" and .address == $a | not)))) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$1"
+}
 SHELLS=" fish bash zsh sh dash nu login "
 
 # Every descendant of a pid, oldest first.
@@ -410,9 +433,10 @@ background_work() {
     && j=$("$CLAUDE_BG" ${cpid:+--pid "$cpid"} ${sid:+--session "$sid"} --json 2>/dev/null) \
     && jq -e '(.real | type == "array") and (.waiters | type == "array")' <<<"$j" >/dev/null 2>&1; then
     [ -z "$waitfile" ] || jq -r '.claude_pid as $c | .waiters[] | select($c != null and .pid != null and .start != null) | "\($c) \(.pid):\(.start)"' <<<"$j" >>"$waitfile"
-    jq -r '.real[] | "real \(.kind)\(if .pid then " " + (.pid | tostring) else "" end): \((.cmd // "")[0:160] | gsub("\\s+"; " ")) (\(.why // "real work"))"' <<<"$j"
+    jq -r '.real[] | "real \(.kind)\(if .pid then " " + (.pid | tostring) else "" end): \((.cmd // "")[0:160] | gsub("\\s+"; " ")) (\(.why // "real work"))"' <<<"$j" || return 1
     return 0
   fi
+  [ -z "$AGREED" ] || { echo "claude-bg cannot tell what runs under this session"; return 0; }
   if [ -n "$cpid" ] && ps -o comm= --ppid "$cpid" 2>/dev/null | grep -qE '^(bash|zsh|sh|fish|dash|timeout|sleep|tail|inotifywait|watch)$'; then
     echo "a background shell or Monitor"; return 0
   fi
@@ -655,7 +679,7 @@ freeze() {
   [ -f "$STATE/$space.json" ] && die "this space is already frozen"
   [[ "$TERM_WAIT" =~ ^[0-9]+$ ]] && [ "$TERM_WAIT" -ge 1 ] || die "FREEZE_TERM_WAIT must be a whole number of seconds, 1 or more"
   p=$(plan "$space") || { echo "$p"; exit 1; }
-  busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
+  busy=$(busy_in "$p")
   [ -z "$busy" ] || die "not frozen: still busy: $busy"
   [ "$(jq '[.terminals[] | select(.kind != "shell")] | length' <<<"$p")" -gt 0 ] || die "nothing runs in this space"
   local jobs
@@ -684,7 +708,7 @@ freeze() {
   # Again after a compaction: the plan is read fresh, and someone may have started a turn meanwhile.
   if [ ${#compacted[@]} -gt 0 ] || [ ${#nocompact[@]} -gt 0 ]; then
     p=$(plan "$space") || { echo "$p"; exit 1; }
-    busy=$(jq -r '[.terminals[] | select(.kind != "shell" and (.status == "working" or .status == "blocked")) | "\(.name // .address) (\(.status))"] | join(", ")' <<<"$p")
+    busy=$(busy_in "$p")
     [ -z "$busy" ] || die "not frozen: still busy after compacting: $busy"
     jobs=$(jobs_of "$p")
     [ -z "$jobs" ] || [ "${FREEZE_FORCE:-0}" = 1 ] || die "not frozen: a job started in this space still runs: $jobs"
@@ -693,6 +717,27 @@ freeze() {
   if [ -n "${FREEZE_PRECHECK:-}" ]; then
     local pre
     pre=$(bash -c "$FREEZE_PRECHECK" 2>&1) || die "not frozen: no longer quiet: $pre"
+  fi
+  if [ -n "$AGREED" ]; then
+    # Read everything fresh: the precheck may have taken long, and this session is working.
+    p=$(plan "$space") || { echo "$p"; exit 1; }
+    jq -e --arg a "$AGREED" --arg s "$AGREED_SID" '[.terminals[] | select(.kind != "shell")]
+      | length == 1 and .[0].kind == "claude" and .[0].address == $a and .[0].session == $s
+        and (.[0].claude_pid | type == "number") and .[0].status != "blocked"' <<<"$p" >/dev/null \
+      || die "not frozen: FREEZE_AGREED needs session $AGREED_SID in terminal $AGREED as the only program of this space, with no open question"
+    jobs=$(jobs_of "$p"); [ -z "$jobs" ] || die "not frozen: a job started in this space still runs: $jobs"
+    echo "freeze.sh: $AGREED agreed to a stop in the middle of a turn ($AGREED_ID)" >&2
+  fi
+  local lost
+  lost=$(jq -r '[.terminals[] | select(.kind != "shell" and (.resume // "") == "") | .name // .address] | join(", ")' <<<"$p")
+  [ -z "$lost" ] || [ -z "$AGREED" ] || die "not frozen: no resume command for $lost"
+  mkdir -p "$STATE/plans" && printf '%s\n' "$p" > "$STATE/plans/$space.json.tmp" \
+    && mv "$STATE/plans/$space.json.tmp" "$STATE/plans/$space.json" || die "not frozen: could not save the resume commands"
+  # Its work once more, as the last thing before the TERM.
+  if [ -n "$AGREED" ]; then
+    cpid=$(jq -er '.terminals[] | select(.kind == "claude") | .claude_pid' <<<"$p") || die "not frozen: no process id for $AGREED"
+    why=$(background_work "$cpid" "$AGREED_SID" "$WAITERS") || die "not frozen: could not look at the work of $AGREED"
+    [ -z "$why" ] || die "not frozen: $AGREED started work just now: $why"
   fi
   while IFS= read -r e; do
     if stop_one "$e"; then
@@ -719,6 +764,9 @@ freeze() {
   fi
   jq -cn --argjson n "${#out[@]}" --arg f "${failed[*]:-}" --args '{frozen:$n, failed:($f | split(" ") | map(select(. != ""))),
     compacted:$ARGS.positional}' "${compacted[@]}"
+  [ -f "$STATE/$space.json" ] && return 0
+  echo "freeze.sh: nothing was saved as frozen; the resume commands are in $STATE/plans/$space.json" >&2
+  return 1
 }
 
 # A new shell for a thawed program, in its old space and tab, named as before when the name is
